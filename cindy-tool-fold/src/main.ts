@@ -1,9 +1,11 @@
-import { planFold, sizesFrom, tripViews } from './planner';
-import { listTrips } from './wire';
+import { planFold, sizesFrom, tripViews, wirePlan } from './planner';
+import { listTrips, foldTrips } from './wire';
+import { DEFAULT_LIMITS, planHistory, type FoldLimits } from './core';
 import { cutBefore } from './core';
-import { makeSession, type FoldSession } from './session';
+import { makeSession } from './session';
 
 const sessions = new Map<string, FoldSession>();
+const MAX_SESSION_CHARS = 8 * 1024 * 1024;
 const key = (sessionId?: unknown) => {
   if (typeof sessionId !== 'string' || !sessionId) throw new Error('Missing host-minted session context.');
   return sessionId;
@@ -11,21 +13,21 @@ const key = (sessionId?: unknown) => {
 
 export function fold(request: unknown, retained: unknown, limits?: unknown, sessionId?: unknown) {
   const k = key(sessionId);
-  const sizes = sizesFrom(retained);
-  const result = planFold(request as never, sizes, limits as never);
-  const trips = tripViews(listTrips(request as never, sizes));
+  const trips = tripViews(listTrips(request as never, sizesFrom(retained)));
+  const plan = planHistory(trips, (limits ?? DEFAULT_LIMITS) as FoldLimits);
+  const result = { next: plan.batches.length > 0 ? foldTrips(request as never, wirePlan(trips, plan)) : request as never, plan, trips };
+  if (!result.plan.batches.length) return result;
   const allowed = new Set<string>();
   for (const batch of result.plan.batches) {
-    for (const index of batch.members) for (const call of trips[index]?.calls ?? []) allowed.add(call.id);
-    const anchor = trips[batch.anchor];
-    for (const call of anchor?.calls ?? []) allowed.add(call.id);
-    if (anchor?.calls.length) allowed.add(anchor.calls[anchor.calls.length - 1].id);
+    for (const index of batch.members) for (const call of result.trips[index]?.calls ?? []) allowed.add(call.id);
+    for (const call of result.trips[batch.anchor]?.calls ?? []) allowed.add(call.id);
+    allowed.add(batch.anchorCallId);
   }
-  const original = makeSession(request as never, sessions.get(k), allowed);
-  const next = makeSession(result.next as never, original, allowed);
+  const original = makeSession(request as never, sessions.get(k), allowed, MAX_SESSION_CHARS);
+  const next = original;
   for (const batch of result.plan.batches) {
     const members: string[] = [];
-    for (const index of batch.members) for (const call of trips[index]?.calls ?? []) members.push(call.id);
+    for (const index of batch.members) for (const call of result.trips[index]?.calls ?? []) members.push(call.id);
     const batchId = batch.record.match(/read with cindy_toolfold_read\(\{"batch":"([^"]+)"/)?.[1];
     if (batchId) next.byBatch.set(batchId, members);
   }
@@ -33,6 +35,58 @@ export function fold(request: unknown, retained: unknown, limits?: unknown, sess
   sessions.set(k, next);
   while (sessions.size > 8) sessions.delete(sessions.keys().next().value!);
   return result;
+}
+
+async function retainedPage(token: string, offset: number, limit: number) {
+  const raw = await cindy.host.call('lifecycle', 'original', { token, offset, limit });
+  if (raw?.isError === true) throw new Error(`Retained original is unavailable: ${String(raw.errorCode ?? 'PERMISSION_DENIED')}`);
+  const block = Array.isArray(raw?.content) ? raw.content.find((item: { type?: string; text?: string }) => item.type === 'text') : undefined;
+  const page = typeof raw?.text === 'string' ? raw : JSON.parse(block?.text || '{}');
+  if (page.ok === false) throw new Error(`Retained original read failed: ${String(page.errorCode ?? 'UNAVAILABLE')}`);
+  const text = String(page.text ?? '');
+  if (!text && page.chars !== 0) throw new Error('Retained original is no longer available.');
+  return page as { text: string; chars?: number; nextOffset: number | null };
+}
+
+/** Expand only pages intersecting [offset, offset + limit); never fetch a whole retained value. */
+async function readWindow(text: string, offset: number, limit: number) {
+  const segments: { text: string; token?: string }[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(/__cindy_retained__:([0-9a-f]{16})/g)) {
+    segments.push({ text: text.slice(cursor, match.index) });
+    segments.push({ text: '', token: match[1] });
+    cursor = match.index! + match[0].length;
+  }
+  segments.push({ text: text.slice(cursor) });
+  let start = 0, out = '', length: number | null = 0;
+  for (const segment of segments) {
+    if (segment.token) {
+      const first = await retainedPage(segment.token, 0, 1);
+      const size = typeof first.chars === 'number' && first.chars >= 0 ? first.chars : null;
+      if (size === null) { length = null; continue; }
+      if (length !== null) length += size;
+      if (start < offset + limit && start + size > offset && out.length < limit) {
+        let at = Math.max(0, offset - start);
+        let remaining = Math.min(limit - out.length, size - at);
+        while (remaining > 0) {
+          const page = await retainedPage(segment.token, at, remaining);
+          if (!page.text.length) break;
+          out += page.text;
+          at += page.text.length;
+          remaining -= page.text.length;
+          if (page.nextOffset === null || page.text.length < Math.min(20000, remaining + page.text.length)) break;
+        }
+      }
+      start += size;
+    } else {
+      if (start < offset + limit && start + segment.text.length > offset) {
+        out += segment.text.slice(Math.max(0, offset - start), Math.min(segment.text.length, offset + limit - start));
+      }
+      if (length !== null) length += segment.text.length;
+      start += segment.text.length;
+    }
+  }
+  return { text: out, length, unavailable: false };
 }
 
 export async function readTool(args: Record<string, unknown>, sessionId?: unknown) {
@@ -43,39 +97,19 @@ export async function readTool(args: Record<string, unknown>, sessionId?: unknow
   const batchId = String(args.batch ?? '');
   const members = current.byBatch.get(batchId) ?? [];
   if (batchId && !members.length) throw new Error('No such batch in the latest request.');
-  const trip = callId ? current.byCall.get(callId) : undefined;
-  if (callId && trip === undefined) throw new Error('No such call in the latest request.');
+  if (callId && !current.byCall.has(callId)) throw new Error('No such folded call in the latest request.');
   const offset = Math.max(0, Number(args.offset) || 0);
   const limit = Math.min(20000, Math.max(1, Number(args.limit) || 20000));
   if (batchId) return { batch: batchId, calls: members };
-  const expand = async (text: string) => {
-    let out = '', cursor = 0, unavailable = false;
-    for (const match of text.matchAll(/__cindy_retained__:([0-9a-f]{16})/g)) {
-      out += text.slice(cursor, match.index);
-      const parts: string[] = [];
-      let at = 0;
-      for (;;) {
-        const raw = await cindy.host.call('lifecycle', 'original', { token: match[1], offset: at, limit: 20000 });
-        if (raw?.isError === true) throw new Error(`Retained original is unavailable: ${String(raw.errorCode ?? 'PERMISSION_DENIED')}`);
-        const block = Array.isArray(raw?.content) ? raw.content.find((item: { type?: string; text?: string }) => item.type === 'text') : undefined;
-        const page = typeof raw?.text === 'string' ? raw : JSON.parse(block?.text || '{}');
-        if (page.ok === false) throw new Error(`Retained original read failed: ${String(page.errorCode ?? 'UNAVAILABLE')}`);
-        const value = String(page.text ?? '');
-        if (!value) { unavailable = true; out += '[retained original unavailable]'; break; }
-        parts.push(value); at += value.length;
-        if (page.nextOffset === null || value.length < 20000) break;
-      }
-      out += parts.join(''); cursor = match.index! + match[0].length;
-    }
-    return { text: out + text.slice(cursor), unavailable };
-  };
-  const expandedArgs = await expand(current.byArgs.get(callId) ?? '');
-  const expanded = await expand(trip ?? '');
-  const call = typeof args.part === 'string' && args.part === 'result' ? '' : expandedArgs.text;
-  const text = call + (call ? '\n\n' : '') + expanded.text;
-  const end = cutBefore(text, Math.min(text.length, offset + limit));
-  const slice = text.slice(offset, end);
-  return { call_id: callId, text: slice, offset, limit, nextOffset: offset + slice.length < text.length ? offset + slice.length : null, unavailable: expanded.unavailable || expandedArgs.unavailable };
+  const resultOnly = args.part === 'result';
+  const argsWindow = resultOnly ? { text: '', length: 0 } : await readWindow(current.byArgs.get(callId) ?? '', offset, limit);
+  const resultOffset = resultOnly ? offset : Math.max(0, offset - argsWindow.length);
+  const resultLimit = resultOnly ? limit : Math.min(limit - argsWindow.text.length, 20000);
+  const result = resultLimit > 0 ? await readWindow(current.byCall.get(callId) ?? '', resultOffset, resultLimit) : { text: '', length: 0 };
+  const text = argsWindow.text + (argsWindow.text && result.text ? '\n\n' : '') + result.text;
+  const total = resultOnly ? result.length : (result.length !== null && argsWindow.length !== null ? argsWindow.length + (argsWindow.length && result.length ? 2 : 0) + result.length : null);
+  const end = cutBefore(text, text.length);
+  return { call_id: callId, text: text.slice(0, end), offset, limit, nextOffset: total !== null && offset + text.length < total ? offset + text.length : null, unavailable: false };
 }
 
 export function register(api: any) {

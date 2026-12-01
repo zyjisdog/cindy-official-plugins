@@ -73,8 +73,8 @@ export function planFold(
   request: Json,
   sizes: Sizes = new Map(),
   limits: FoldLimits = DEFAULT_LIMITS,
-): { next: Json; plan: HistoryPlan } {
+): { next: Json; plan: HistoryPlan; trips: TripView[] } {
   const trips = tripViews(listTrips(request, sizes));
   const plan = planHistory(trips, limits);
-  return { next: plan.batches.length > 0 ? foldTrips(request, wirePlan(trips, plan)) : request, plan };
+  return { next: plan.batches.length > 0 ? foldTrips(request, wirePlan(trips, plan)) : request, plan, trips };
 }

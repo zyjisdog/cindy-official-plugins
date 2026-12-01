@@ -185,6 +185,20 @@ describe('reasoning goes with the call', () => {
     expect(text).toContain('the plan');
   });
 
+  it('gemini: pairs Pi replay calls that have no functionCall.id', () => {
+    const request = requestFor('gemini', trips());
+    for (const entry of request.contents as Json[]) {
+      if (!Array.isArray(entry.parts)) continue;
+      for (const part of entry.parts as Json[]) {
+        if (part.functionCall && typeof part.functionCall === 'object') delete part.functionCall.id;
+        if (part.functionResponse && typeof part.functionResponse === 'object') delete part.functionResponse.id;
+      }
+    }
+    const { next } = planFold(request);
+    expect((next.contents as Json[]).some(entry => Array.isArray(entry.parts)
+      && entry.parts.some(part => part && typeof part.functionResponse?.response?.output === 'string' && part.functionResponse.response.output.includes('[folded]')))).toBe(true);
+  });
+
   it('responses: a folded call takes the reasoning item that produced it; a kept call keeps its own', () => {
     const request = requestFor('responses', trips());
     const items = request.input as Json[];

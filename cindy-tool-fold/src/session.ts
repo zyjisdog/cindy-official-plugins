@@ -8,7 +8,7 @@ function text(value: unknown): string {
   return value == null ? '' : JSON.stringify(value);
 }
 
-export function makeSession(request: Json, previous?: FoldSession, allowed?: ReadonlySet<string>): FoldSession {
+export function makeSession(request: Json, previous?: FoldSession, allowed?: ReadonlySet<string>, maxChars = 8 * 1024 * 1024): FoldSession {
   const byCall = new Map(previous?.byCall ?? []);
   const byArgs = new Map(previous?.byArgs ?? []);
   const byBatch = new Map<string, string[]>();
@@ -18,14 +18,20 @@ export function makeSession(request: Json, previous?: FoldSession, allowed?: Rea
     if (byArgs.size > 4096) byArgs.delete(byArgs.keys().next().value!);
   };
   const setCall = (id: unknown, value: unknown) => {
-    if (typeof id === 'string' && keep(id) && !byCall.has(id)) byCall.set(id, text(value));
-    if (byCall.size > 4096) byCall.delete(byCall.keys().next().value!);
+    if (typeof id === 'string' && keep(id) && !byCall.has(id)) {
+      const content = text(value);
+      byCall.set(id, content);
+      if (byCall.size > 4096) {
+        const oldest = byCall.keys().next().value!;
+        byCall.delete(oldest);
+      }
+    }
   };
   const walk = (value: unknown, batch?: string[]): void => {
     if (Array.isArray(value)) return value.forEach(item => walk(item, batch));
     if (!value || typeof value !== 'object') return;
     const item = value as Record<string, unknown>;
-    if (typeof item.type === 'string' && /tool.use|function.call/i.test(item.type)) {
+    if (typeof item.type === 'string' && /tool.use|function.call/i.test(item.type) && !/output$/i.test(item.type)) {
       setArg(item.call_id ?? item.id, item.arguments ?? item.input ?? item.args);
     } else if (Array.isArray(item.tool_calls)) {
       for (const call of item.tool_calls) {
@@ -66,5 +72,17 @@ export function makeSession(request: Json, previous?: FoldSession, allowed?: Rea
     }
   };
   walk(request);
+  let chars = [...byCall].reduce((sum, [, value]) => sum + value.length, 0) + [...byArgs].reduce((sum, [, value]) => sum + value.length, 0);
+  while (chars > maxChars && byCall.size) {
+    const id = byCall.keys().next().value!;
+    chars -= byCall.get(id)!.length + (byArgs.get(id)?.length ?? 0);
+    byCall.delete(id);
+    byArgs.delete(id);
+  }
+  while (chars > maxChars && byArgs.size) {
+    const id = byArgs.keys().next().value!;
+    chars -= byArgs.get(id)!.length;
+    byArgs.delete(id);
+  }
   return { byCall, byBatch, byArgs };
 }

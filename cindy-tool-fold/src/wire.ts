@@ -293,6 +293,7 @@ interface GeminiSite {
 
 function geminiSites(request: Json): Map<string, GeminiSite> {
   const sites = new Map<string, GeminiSite>();
+  const pending: Array<{ name: string; id: string }> = [];
   const contents = Array.isArray(request.contents) ? request.contents : [];
   for (let msg = 0; msg < contents.length; msg += 1) {
     const content = contents[msg];
@@ -302,12 +303,25 @@ function geminiSites(request: Json): Map<string, GeminiSite> {
       if (!isObject(item)) continue;
       const call = isObject(item.functionCall) ? item.functionCall : null;
       const result = isObject(item.functionResponse) ? item.functionResponse : null;
-      const id = typeof call?.id === 'string' ? call.id : typeof result?.id === 'string' ? result.id : null;
-      if (!id) continue;
-      const site = sites.get(id) ?? { msg: -1, part: -1 };
-      if (call) { site.msg = msg; site.part = part; }
-      if (result) site.result = { msg, part };
-      sites.set(id, site);
+      if (call) {
+        // Pi replays Gemini calls without ids. Positional pairing is still stable:
+        // responses arrive in the same order, with the function name as a guard.
+        const name = typeof call.name === 'string' ? call.name : '';
+        const id = typeof call.id === 'string' ? call.id : `gemini-${msg}-${part}`;
+        sites.set(id, { msg, part });
+        pending.push({ name, id });
+      } else if (result) {
+        const name = typeof result.name === 'string' ? result.name : '';
+        const id = typeof result.id === 'string'
+          ? result.id
+          : pending.findIndex(entry => entry.name === name);
+        if (typeof id !== 'string' && !(typeof id === 'number' && id >= 0)) continue;
+        const match = id >= 0 ? pending.splice(id, 1)[0] : pending.shift();
+        if (!match) continue;
+        const site = sites.get(match.id) ?? { msg: -1, part: -1 };
+        site.result = { msg, part };
+        sites.set(match.id, site);
+      }
     }
   }
   return sites;
@@ -392,7 +406,7 @@ export function foldTrips(request: Json, plan: FoldPlan): Json {
       if (!isObject(message) || message.role !== 'assistant') return true;
       if (Array.isArray(message.tool_calls) && message.tool_calls.length === 0) delete message.tool_calls;
       if (Array.isArray(message.content) && message.content.length === 0) message.content = null;
-      return !(message.content == null && message.tool_calls == null);
+      return !(message.content == null && message.tool_calls == null && !['reasoning_content', 'refusal', 'name', 'function_call'].some(field => message[field] != null));
     });
   }
   return copy;
@@ -621,6 +635,10 @@ function mergeAcrossGaps(request: Json, format: WireFormat, original: readonly u
       continue;
     }
     const item = raw as Json;
+    for (const [field, value] of Object.entries(item)) {
+      if (['role', 'content', 'tool_calls', 'parts', 'type'].includes(field)) continue;
+      if (prev![field] == null) prev![field] = value;
+    }
     if (format === 'gemini') {
       prev!.parts = [...((prev!.parts as unknown[]) ?? []), ...((item.parts as unknown[]) ?? [])];
     } else if (format === 'chat') {
@@ -636,5 +654,11 @@ function mergeAcrossGaps(request: Json, format: WireFormat, original: readonly u
       prev!.content = [...blocks(prev!), ...blocks(item)];
     }
   }
-  request[LIST_KEY[format]] = out;
+  request[LIST_KEY[format]] = out.filter(item => format !== 'chat' || !canDropChatAssistant(item));
+}
+
+function canDropChatAssistant(message: Json): boolean {
+  if (message.role !== 'assistant') return false;
+  if (['reasoning_content', 'refusal', 'name', 'function_call'].some(key => message[key] != null)) return false;
+  return !Array.isArray(message.tool_calls) && (message.content == null || message.content === '');
 }

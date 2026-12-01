@@ -23,9 +23,11 @@
         "properties": {
           "batch": { "type": "string", "description": "记录中的批次 id，例如 r1" },
           "call_id": { "type": "string", "description": "记录中的调用 id" },
+          "part": { "type": "string", "enum": ["all", "result"], "description": "默认返回参数与结果；result 只返回结果" },
           "offset": { "type": "integer", "minimum": 0 },
           "limit": { "type": "integer", "minimum": 1, "maximum": 20000 }
-        }
+        },
+        "additionalProperties": false
       }
     }
   ]
