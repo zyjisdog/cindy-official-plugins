@@ -1,0 +1,10 @@
+{
+  "name": "@cindy-official/cindy-tool-fold",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Build-only dependencies for the Cindy tool-fold plugin.",
+  "scripts": {},
+  "devDependencies": {
+    "esbuild": "0.27.0"
+  }
+}
