@@ -166,7 +166,7 @@ function planHistory(trips, limits = DEFAULT_LIMITS) {
 }
 
 // src/wire.ts
-var LIST_KEY = { anthropic: "messages", responses: "input", chat: "messages", gemini: "contents" };
+var LIST_KEY = { anthropic: "messages", responses: "input", chat: "messages", gemini: "contents", pi: "messages" };
 var isObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 var RETAINED_RE = /^__cindy_retained__:(.+)$/;
 function serializedArgsChars(value) {
@@ -199,6 +199,7 @@ function bodyText(value) {
     if (!isObject(block)) continue;
     if (typeof block.text === "string") text2 += block.text;
     else if (typeof block.content === "string") text2 += block.content;
+    else if (typeof block.input_text === "string") text2 += block.input_text;
   }
   return text2;
 }
@@ -209,6 +210,7 @@ function resultBlocksAreText(value) {
 }
 function detectFormat(request) {
   if (Array.isArray(request.contents)) return "gemini";
+  if (Array.isArray(request.messages) && request.messages.some((message) => isObject(message) && message.role === "toolResult")) return "pi";
   if (Array.isArray(request.input)) return "responses";
   if (!Array.isArray(request.messages)) return null;
   const isChat = request.messages.some(
@@ -300,12 +302,12 @@ function responsesTrips(request, sizes) {
       callId,
       name: typeof call.name === "string" ? call.name : "",
       argsChars: stringChars(rawArgs, sizes),
-      resultChars: typeof result?.output === "string" ? stringChars(result.output, sizes) : 0,
+      resultChars: stringChars(bodyText(result?.output), sizes),
       isError: false,
       tail: "",
       turn: turnOf.get(site.call) ?? 0,
       complete: !!result,
-      textOnly: result ? typeof result.output === "string" : true
+      textOnly: result ? resultBlocksAreText(result.output) : true
     });
   }
   return trips;
@@ -430,8 +432,74 @@ function textBodyOf(response) {
   if (typeof response.content === "string") return response.content;
   return Array.isArray(response.parts) ? bodyText(response.parts) : "";
 }
+function piTrips(request, sizes) {
+  const messages = Array.isArray(request.messages) ? request.messages : [];
+  const results = /* @__PURE__ */ new Map();
+  messages.forEach((message, index) => {
+    if (isObject(message) && message.role === "toolResult" && typeof message.toolCallId === "string") {
+      results.set(message.toolCallId, { index, message });
+    }
+  });
+  const trips = [];
+  messages.forEach((message, index) => {
+    if (!isObject(message) || message.role !== "assistant" || !Array.isArray(message.content)) return;
+    for (const block of message.content) {
+      if (!isObject(block) || block.type !== "toolCall" || typeof block.id !== "string") continue;
+      const found = results.get(block.id);
+      const result = found?.message;
+      const body = result ? textOf(result.content) : "";
+      trips.push({
+        callId: block.id,
+        name: typeof block.name === "string" ? block.name : "",
+        argsChars: isObject(block.arguments) ? JSON.stringify(block.arguments).length : stringChars(textOf(block.arguments), sizes),
+        resultChars: result ? typeof result.content === "string" ? stringChars(result.content, sizes) : textChars(result.content, sizes) : 0,
+        isError: result?.isError === true,
+        tail: result?.isError === true ? lastLine(body) : "",
+        turn: index,
+        complete: found !== void 0,
+        textOnly: result === void 0 || resultBlocksAreText(result.content)
+      });
+    }
+  });
+  return trips;
+}
+function foldPi(request, plan) {
+  const messages = request.messages;
+  const drop = new Set(plan.drop);
+  const records = new Map(plan.record.map((entry) => [entry.callId, entry.text]));
+  const pointers = new Set(plan.pointers);
+  const kept = messages.filter((message) => {
+    if (!isObject(message)) return true;
+    if (message.role === "toolResult") return !drop.has(String(message.toolCallId ?? ""));
+    if (message.role === "assistant" && Array.isArray(message.content)) {
+      message.content = message.content.filter((block) => {
+        if (!isObject(block) || block.type !== "toolCall") return !drop.has("");
+        return !drop.has(String(block.id));
+      });
+      return message.content.length > 0;
+    }
+    return true;
+  });
+  for (const message of kept) {
+    if (!isObject(message)) continue;
+    if (message.role === "toolResult") {
+      const text2 = records.get(String(message.toolCallId ?? ""));
+      if (text2 !== void 0) message.content = [{ type: "text", text: text2 }];
+    } else if (message.role === "assistant" && Array.isArray(message.content)) {
+      message.content = message.content.map((block) => {
+        if (!isObject(block) || block.type !== "toolCall") return block;
+        const copy = { ...block };
+        if (pointers.has(String(copy.id))) copy.arguments = foldedArguments(String(copy.id));
+        return copy;
+      });
+    }
+  }
+  request.messages = kept;
+  return request;
+}
 function listTrips(request, sizes = /* @__PURE__ */ new Map()) {
   const format = detectFormat(request);
+  if (format === "pi") return piTrips(request, sizes);
   if (format === "anthropic") return anthropicTrips(request, sizes);
   if (format === "responses") return responsesTrips(request, sizes);
   if (format === "chat") return chatTrips(request, sizes);
@@ -451,7 +519,8 @@ var FOLDERS = {
   anthropic: foldAnthropic,
   responses: foldResponses,
   chat: foldChat,
-  gemini: foldGemini
+  gemini: foldGemini,
+  pi: foldPi
 };
 function foldAnthropic(request, plan) {
   const sites = anthropicSites(request);
@@ -494,13 +563,7 @@ function foldAnthropic(request, plan) {
     const message = messages[site.call.msg];
     if (!isObject(message) || !Array.isArray(message.content)) continue;
     const block = message.content[site.call.block];
-    if (isObject(block)) {
-      block.input = foldedArguments(callId);
-      const results = message.content.map((candidate, index) => ({ candidate, index })).filter(({ candidate }) => isObject(candidate) && candidate.type === "toolResult");
-      if (results.length > 0 && results.every(({ candidate }) => isObject(candidate) && typeof candidate.toolCallId === "string" && drop.has(candidate.toolCallId))) {
-        for (const { index } of results) dropBlock(site.call.msg, index);
-      }
-    }
+    if (isObject(block)) block.input = foldedArguments(callId);
     dropReasoning(message, "content", isAnthropicReasoning, (block2) => dropBlock(site.call.msg, block2));
   }
   for (const [msg, blocks] of removals) {
@@ -540,9 +603,12 @@ function foldResponses(request, plan) {
   }
   for (const callId of plan.pointers) {
     const site = sites.get(callId);
-    if (!site) continue;
+    if (!site || site.result === void 0) continue;
     const item = items[site.call];
-    if (isObject(item)) item.arguments = JSON.stringify(foldedArguments(callId));
+    if (isObject(item)) {
+      item.arguments = JSON.stringify(foldedArguments(callId));
+      if ("input" in item) item.input = item.arguments;
+    }
   }
   request.input = items.filter((_, index) => !removed.has(index));
   return request;
@@ -603,6 +669,7 @@ function foldGemini(request, plan) {
     part.functionResponse.response = { output: entry.text };
   }
   for (const callId of plan.pointers) {
+    if (plan.record.some((entry) => entry.callId === callId)) continue;
     const site = sites.get(callId);
     if (!site) continue;
     const owner = contents[site.msg];
@@ -732,14 +799,14 @@ function makeSession(request, previous) {
     if (!value || typeof value !== "object") return;
     const item = value;
     if (typeof item.type === "string" && /tool.use|function.call/i.test(item.type) && typeof item.id === "string" && item.id) {
-      byArgs.set(item.id, text(item.input ?? item.arguments));
+      if (!byArgs.has(item.id)) byArgs.set(item.id, text(item.input ?? item.arguments));
     } else if (Array.isArray(item.tool_calls)) {
       for (const call of item.tool_calls) {
         const entry = call;
         const fn = entry.function;
-        if (typeof entry.id === "string") byArgs.set(entry.id, text(fn?.arguments));
+        if (typeof entry.id === "string" && !byArgs.has(entry.id)) byArgs.set(entry.id, text(fn?.arguments));
       }
-    } else if (typeof item.type === "string" && item.type === "function_call" && typeof item.call_id === "string") {
+    } else if (typeof item.type === "string" && item.type === "function_call" && typeof item.call_id === "string" && !byArgs.has(item.call_id)) {
       byArgs.set(item.call_id, text(item.arguments));
     } else if (item.functionCall && typeof item.functionCall === "object" && typeof item.id === "string") {
       byArgs.set(item.id, text(item.functionCall.args));
@@ -747,7 +814,7 @@ function makeSession(request, previous) {
     if (Array.isArray(item.parts)) {
       for (const part of item.parts) {
         const fn = part?.functionCall;
-        if (typeof fn?.id === "string") byArgs.set(fn.id, text(fn.args));
+        if (typeof fn?.id === "string" && !byArgs.has(fn.id)) byArgs.set(fn.id, text(fn.args));
       }
     }
     let ids = batch;
@@ -756,19 +823,20 @@ function makeSession(request, previous) {
       if (ids.length) byBatch.set(item.text.match(/read with cindy_toolfold_read\(\{"batch":"([^"]+)"/)?.[1] ?? "", ids);
     }
     if ((item.type === "function_call_output" || item.type === "custom_tool_call_output") && typeof item.call_id === "string") {
-      byCall.set(item.call_id, text(item.output));
-    } else if (typeof item.type === "string" && /tool.result/i.test(item.type) && typeof item.tool_use_id === "string") {
+      byCall.set(item.call_id, byCall.get(item.call_id) ?? text(item.output));
+    } else if (typeof item.type === "string" && /tool.result/i.test(item.type) && typeof item.tool_use_id === "string" || item.role === "toolResult" && typeof item.toolCallId === "string") {
+      const id = typeof item.tool_use_id === "string" ? item.tool_use_id : String(item.toolCallId);
       const value2 = text(item.content ?? item.output);
-      byCall.set(item.tool_use_id, value2);
+      byCall.set(id, byCall.get(id) ?? value2);
       if (ids) {
-        for (const id of ids) if (!byCall.has(id)) byCall.set(id, value2);
+        for (const id2 of ids) if (!byCall.has(id2)) byCall.set(id2, value2);
       }
     } else if (item.role === "tool" && typeof item.tool_call_id === "string") {
-      byCall.set(item.tool_call_id, text(item.content));
+      byCall.set(item.tool_call_id, byCall.get(item.tool_call_id) ?? text(item.content));
     } else if (item.functionResponse && typeof item.functionResponse === "object") {
       const response = item.functionResponse;
       const id = String(response.id ?? response.name ?? "");
-      if (id) byCall.set(id, text(response.response && typeof response.response === "object" && "output" in response.response ? response.response.output : response.response));
+      if (id && !byCall.has(id)) byCall.set(id, text(response.response && typeof response.response === "object" && "output" in response.response ? response.response.output : response.response));
     } else {
       Object.values(item).forEach((child) => walk(child, ids));
     }
@@ -779,13 +847,32 @@ function makeSession(request, previous) {
 
 // src/main.ts
 var sessions = /* @__PURE__ */ new Map();
+function sessionInput(request) {
+  if (!Array.isArray(request?.messages) || !request.messages.some((message) => message?.role === "toolResult")) return request;
+  const messages = [];
+  const results = new Map(request.messages.filter((message) => message?.role === "toolResult").map((message) => [message.toolCallId, message]));
+  for (const message of request.messages) {
+    if (message?.role === "toolResult") continue;
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) {
+      messages.push(message);
+      continue;
+    }
+    const calls = message.content.filter((block) => block?.type === "toolCall");
+    messages.push(message);
+    for (const block of calls) {
+      const result = results.get(block.id);
+      messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: block.id, content: result?.content ?? [], is_error: result?.isError === true }] });
+    }
+  }
+  return { ...request, messages };
+}
 var key = (sessionId) => typeof sessionId === "string" && sessionId ? sessionId : "default";
 function fold(request, retained, limits, sessionId) {
   const k = key(sessionId);
   const sizes = sizesFrom(retained);
   const result = planFold(request, sizes, limits);
-  const original = makeSession(request, sessions.get(k));
-  const next = makeSession(result.next, original);
+  const original = makeSession(sessionInput(request), sessions.get(k));
+  const next = makeSession(sessionInput(result.next), original);
   const trips = tripViews(listTrips(request, sizes));
   for (const batch of result.plan.batches) {
     const members = [];

@@ -9,7 +9,7 @@ import test from 'node:test';
 const require = createRequire(import.meta.url);
 const dir = mkdtempSync(join(tmpdir(), 'tool-fold-'));
 buildSync({ entryPoints: ['src/main.ts'], bundle: true, platform: 'node', format: 'cjs', outfile: join(dir, 'main.cjs') });
-const { register } = require(join(dir, 'main.cjs'));
+const { register, readTool } = require(join(dir, 'main.cjs'));
 process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
 
 test('payload folds old trips and the read tool returns retained original text', async () => {
@@ -48,3 +48,74 @@ test('payload failures skip optimization without blocking the request', async ()
   await globalThis.cindy.handler({ type: 'event', name: 'will-model-request', hookId: 'h1', data: { phase: 'payload', request: cyclic } });
   assert.deepEqual(sent, [{ type: 'event-verdict', hookId: 'h1', action: 'skip-optimization' }]);
 });
+
+function makeEngineHistory(format) {
+  const messages = [{ role: 'user', content: 'Please run 36 checks.' }];
+  const input = [{ role: 'user', content: [{ type: 'input_text', text: 'Please run 36 checks.' }] }];
+  for (let i = 1; i <= 36; i += 1) {
+    const args = JSON.stringify({ check: i, data: 'x'.repeat(1100) });
+    const output = `result-${i}:` + 'y'.repeat(1100);
+    if (format === 'claude') {
+      messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: `c${i}`, name: 'bash', input: { check: i, data: 'x'.repeat(1100) } }] });
+      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `c${i}`, content: [{ type: 'text', text: output }] }] });
+    } else if (format === 'pi') {
+      messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: `c${i}`, name: 'bash', arguments: { check: i, data: 'x'.repeat(1100) } }] });
+      messages.push({ role: 'toolResult', toolCallId: `c${i}`, toolName: 'bash', content: [{ type: 'text', text: output }] });
+    } else {
+      input.push({ type: 'custom_tool_call', call_id: `c${i}`, name: 'bash', input: args });
+      input.push({ type: 'custom_tool_call_output', call_id: `c${i}`, output: [{ type: 'input_text', text: output }] });
+    }
+  }
+  return format === 'codex' ? { input } : { messages };
+}
+
+function visibleText(request, format) {
+  const blockText = (block) => Array.isArray(block?.content)
+    ? block.content.map((part) => part.text ?? '').join('')
+    : String(block?.text ?? block?.input ?? block?.content ?? '');
+  if (format === 'codex') {
+    return request.input.map((item) => {
+      if (item.content) return blockText(item);
+      const body = item.output ?? item.input;
+      return Array.isArray(body) ? body.map((part) => part.text).join('') : typeof body === 'string' ? body : '';
+    }).join('\n');
+  }
+  return request.messages.map((message) => {
+    const content = Array.isArray(message.content) ? message.content : [{ type: 'text', text: message.content }];
+    return content.map((block) => block?.type === 'tool_use'
+      ? JSON.stringify(block.input)
+      : format === 'pi' && block?.type === 'toolCall'
+        ? (typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? block.input ?? {}))
+        : blockText(block)).join('');
+  }).join('\n');
+}
+
+test('claude, pi and codex produce the same visible projection and read back originals', async () => {
+  let verdict;
+  const plugin = { onHostMessage(fn) { this.handler = fn; }, send(value) { verdict = value; }, host: { call() {} } };
+  register(plugin);
+  const projections = {};
+  for (const format of ['claude', 'pi', 'codex']) {
+    await globalThis.cindy.handler({ type: 'event', name: 'will-model-request', hookId: `fold-${format}`, data: { phase: 'payload', request: makeEngineHistory(format), sessionId: `request-${format}` } });
+    assert.equal(verdict.action, 'transform', format);
+    const request = verdict.request;
+    assert.equal(visibleText(request, format).includes('result-1:'), false, `${format} must hide old output`);
+    assert.match(visibleText(request, format), /\[folded\]/, `${format} record`);
+    projections[format] = visibleText(request, format).replaceAll(/r\d+/g, 'rN');
+    for (let i = 1; i <= 32; i += 1) {
+      const read = await readTool({ call_id: `c${i}`, part: 'result', limit: 20000 }, `request-${format}`);
+      assert.equal(read.text, `result-${i}:` + 'y'.repeat(1100));
+    }
+  }
+  assertSameVisible(projections.claude, projections.pi, 'claude vs pi');
+  assertSameVisible(projections.pi, projections.codex, 'pi vs codex');
+});
+
+function assertSameVisible(actual, expected, label) {
+  for (let i = 0; i < actual.length; i += 1) {
+    if (actual[i] !== expected[i]) {
+      assert.fail(`${label} at ${i}: actual=${JSON.stringify(actual.slice(Math.max(0, i - 60), i + 100))} expected=${JSON.stringify(expected.slice(Math.max(0, i - 60), i + 100))}`);
+    }
+  }
+}
+

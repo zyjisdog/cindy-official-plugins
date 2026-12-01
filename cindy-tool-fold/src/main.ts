@@ -3,14 +3,31 @@ import { listTrips } from './wire';
 import { makeSession, type FoldSession } from './session';
 
 const sessions = new Map<string, FoldSession>();
+// Indexing uses the provider-neutral session view; Pi results are independent messages.
+function sessionInput(request: any) {
+  if (!Array.isArray(request?.messages) || !request.messages.some((message: any) => message?.role === 'toolResult')) return request;
+  const messages: any[] = [];
+  const results = new Map(request.messages.filter((message: any) => message?.role === 'toolResult').map((message: any) => [message.toolCallId, message]));
+  for (const message of request.messages) {
+    if (message?.role === 'toolResult') continue;
+    if (message?.role !== 'assistant' || !Array.isArray(message.content)) { messages.push(message); continue; }
+    const calls = message.content.filter((block: any) => block?.type === 'toolCall');
+    messages.push(message);
+    for (const block of calls) {
+      const result = results.get(block.id);
+      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: block.id, content: result?.content ?? [], is_error: result?.isError === true }] });
+    }
+  }
+  return { ...request, messages };
+}
 const key = (sessionId?: unknown) => typeof sessionId === 'string' && sessionId ? sessionId : 'default';
 
 export function fold(request: unknown, retained: unknown, limits?: unknown, sessionId?: unknown) {
   const k = key(sessionId);
   const sizes = sizesFrom(retained);
   const result = planFold(request as never, sizes, limits as never);
-  const original = makeSession(request as never, sessions.get(k));
-  const next = makeSession(result.next as never, original);
+  const original = makeSession(sessionInput(request), sessions.get(k));
+  const next = makeSession(sessionInput(result.next), original);
   const trips = tripViews(listTrips(request as never, sizes));
   for (const batch of result.plan.batches) {
     const members: string[] = [];
