@@ -29,6 +29,9 @@
     "cindy-art": {
       "audience": "all"
     },
+    "cindy-tool-fold": {
+      "audience": "all"
+    },
     "cindy-web-search": {
       "audience": "all"
     },

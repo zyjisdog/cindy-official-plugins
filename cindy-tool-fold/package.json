@@ -3,7 +3,10 @@
   "private": true,
   "version": "0.1.0",
   "description": "Build-only dependencies for the Cindy tool-fold plugin.",
-  "scripts": {},
+  "scripts": {
+    "build": "esbuild src/main.ts --bundle --platform=node --format=cjs --outfile=main.js",
+    "test": "node --test .tests/*.test.mjs"
+  },
   "devDependencies": {
     "esbuild": "0.27.0"
   }

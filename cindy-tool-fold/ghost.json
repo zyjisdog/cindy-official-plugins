@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 3,
+  "id": "cindy-tool-fold",
+  "name": "工具载荷折叠",
+  "description": "把较早的工具调用与结果折叠成可读回的指针，减少重复进入模型上下文的内容。",
+  "whenToUse": "需要减少长任务里反复发送的工具输出；可在记录中按调用 id 或批次取回原文。",
+  "version": "0.1.0",
+  "minCindyVersion": "0.1.160",
+  "entry": "main.js",
+  "subscribe": {
+    "hooks": ["will-model-request"],
+    "defaultOn": true
+  },
+  "setup": { "requires": [] },
+  "releaseNotes": "首个版本：跨 Pi、Claude Code、Codex 请求投影折叠历史工具载荷。",
+  "tools": [
+    {
+      "name": "cindy_toolfold_read",
+      "description": "取回已折叠工具的原文。传 batch 列出该批调用；传 call_id 精确读取。offset/limit 用于续读，每次最多 20000 字符。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "batch": { "type": "string", "description": "记录中的批次 id，例如 r1" },
+          "call_id": { "type": "string", "description": "记录中的调用 id" },
+          "offset": { "type": "integer", "minimum": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 20000 }
+        }
+      }
+    }
+  ]
+}

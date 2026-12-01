@@ -1,0 +1,10 @@
+{
+  "name": "Tool Payload Folding",
+  "description": "Folds older tool calls and results into readable pointers, reducing repeated context. Active for every task on this computer once installed and enabled.",
+  "whenToUse": "Use to reduce repeatedly sent tool output in long tasks; originals can be read back by call or batch id.",
+  "tools": {
+    "cindy_toolfold_read": {
+      "description": "Read a folded tool's original output. Use batch to list calls in a batch, or call_id for one call. offset/limit paginate up to 20000 characters per read."
+    }
+  }
+}

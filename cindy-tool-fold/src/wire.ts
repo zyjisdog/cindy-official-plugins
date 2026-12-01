@@ -48,7 +48,7 @@ export interface FoldPlan {
 
 export type Json = Record<string, unknown>;
 
-const isObject = (value: unknown): value is Json => !!value && typeof value === 'object' && !Array.isArray(value);
+export const isObject = (value: unknown): value is Json => !!value && typeof value === 'object' && !Array.isArray(value);
 
 /** Chars of strings the host externalised; only the host's size list knows them. */
 export type Sizes = ReadonlyMap<string, number>;
@@ -86,7 +86,7 @@ function jsonChars(value: unknown, sizes: Sizes): number {
 }
 
 /** Text of a tool result body, ignoring images and other non-text blocks. */
-function bodyText(value: unknown): string {
+export function bodyText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (!Array.isArray(value)) return '';
   let text = '';
