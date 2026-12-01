@@ -10,6 +10,7 @@
   "entry": "main.js",
   "subscribe": {
     "hooks": ["will-model-request"],
+    "topics": ["turn"],
     "defaultOn": true
   },
   "setup": { "requires": [] },

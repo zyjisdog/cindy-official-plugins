@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工具载荷折叠 · 使用统计</title>
+<style>
+:root{color-scheme:light dark;--bg:var(--cindy-bg,#fff);--fg:var(--cindy-fg,#202124);--muted:var(--cindy-muted,#68707b);--line:var(--cindy-border,#d8dde5);--accent:var(--cindy-primary,#356fd4)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 system-ui,sans-serif}main{max-width:760px;margin:auto;padding:24px}h1{font-size:22px;margin:0 0 4px}.muted{color:var(--muted)}.row{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:24px 0 12px}.row strong{font-size:16px}button{font:inherit;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--fg);padding:8px 13px;cursor:pointer}button.primary{background:var(--accent);color:#fff;border-color:transparent}button:disabled{opacity:.5;cursor:default}.actions{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}.stat{border:1px solid var(--line);border-radius:10px;padding:12px}.stat b{display:block;font-size:20px}.stat span{color:var(--muted);font-size:12px}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:12px;font:12px/1.5 ui-monospace,monospace}.notice{border-left:3px solid var(--accent);padding:8px 12px;background:color-mix(in srgb,var(--accent) 7%,transparent);margin:12px 0}.switch{position:relative;width:44px;height:25px;display:inline-block}.switch input{opacity:0;width:0;height:0}.slider{position:absolute;inset:0;background:#8b93a0;border-radius:20px;transition:.2s}.slider:before{content:"";position:absolute;width:19px;height:19px;left:3px;top:3px;border-radius:50%;background:#fff;transition:.2s}.switch input:checked+.slider{background:var(--accent)}.switch input:checked+.slider:before{transform:translateX(19px)}.switch input:focus-visible+.slider{outline:2px solid var(--accent);outline-offset:2px}[hidden]{display:none!important}@media(max-width:520px){main{padding:16px}}
+</style></head><body><main>
+<h1>使用统计</h1><div class="muted">工具载荷折叠的实际效果，仅保存在本机。</div>
+<div class="row"><strong>使用统计</strong><label class="switch"><input id="enabled" type="checkbox" aria-label="启用使用统计"><span class="slider"></span></label></div>
+<p>开启后，我们会用匿名代号代替你的账号和设备 ID，了解工具载荷折叠的实际优化情况，帮助我们继续优化算法。</p>
+<p class="muted">统计仅保存在本机。只有你手动点击上传并完成预览后，才会打开 GitHub Discussion 页面，由你自行发布。不会发送账号、设备、任务、路径、代码或工具输出。</p>
+<div id="summary" class="grid"></div>
+<p class="muted" id="identity"></p>
+<div class="actions"><button id="share" class="primary">上传数据</button><button id="delete">删除本机数据</button></div>
+<p class="muted" id="status" role="status"></p>
+<section id="preview" hidden><h2>上传预览</h2><div class="notice">以下内容将由你手动发布到 GitHub Discussion。发布后可能被公开复制，无法保证撤回。插件不会替你发布。</div><p id="meta" class="muted"></p><pre id="json"></pre><div class="actions"><button id="copy">复制统计 JSON</button><button id="post" class="primary">已粘贴，去 GitHub Discussion Post</button><button id="close">取消</button></div></section>
+</main><script>
+const $=id=>document.getElementById(id);let state=null,report=null;
+function channel(){return new BroadcastChannel('cindy-tool-fold-settings')}
+const bc=channel();
+function rpc(action){return new Promise((resolve,reject)=>{const reqId=crypto.randomUUID();const timer=setTimeout(()=>{bc.postMessage({type:'settings-request',reqId,action});},300);function on(e){const m=e.data;if(!m||m.reqId!==reqId)return;clearTimeout(timer);bc.removeEventListener('message',on);m.ok?resolve(m.result):reject(new Error(m.error))}bc.addEventListener('message',on);bc.postMessage({type:'settings-request',reqId,action})})}
+function fmt(n){return Number(n||0).toLocaleString()}
+function render(){if(!state)return;const s=state;$('enabled').checked=s.enabled;const billing=s.billing||{}, tokens=billing.actualInputTokens||0, cost=billing.actualCostUsd, savedTokens=Object.values(billing.models||{}).reduce((n,m)=>n+(m.estimatedSavedInputTokens||0),0);
+$('summary').innerHTML=[['请求',s.requests],['折叠批次',s.foldedBatches],['实际输入 token',tokens],['折叠节省估算 token',savedTokens],['实际估算费用',cost==null?'价格未知':`$${cost.toFixed(4)}`],['读回',s.readRequests],['降级',s.degraded]].map(([k,v])=>`<div class="stat"><b>${fmt(v)}</b><span>${k}</span></div>`).join('');$('identity').textContent=(s.code?`匿名代号：${s.code} · `:'')+'实际 token 来自回合 usage；节省 token 为反事实估算。';$('share').disabled=!s.enabled}
+async function load(){try{const r=await rpc('get');state=r.stats;report=r.report;render()}catch(e){$('status').textContent=String(e.message||e)}}
+$('enabled').onchange=async()=>{try{const r=await rpc($('enabled').checked?'enable':'disable');state=r.stats;render();$('status').textContent=$('enabled').checked?'已开启':'已关闭，本机统计数据已删除'}catch(e){$('status').textContent=String(e.message||e);load()}};
+$('delete').onclick=async()=>{if(!confirm('删除本机使用统计数据？已手动发布到 GitHub 的内容不受影响。'))return;const r=await rpc('reset');state=r.stats;report=r.report;render();$('preview').hidden=true;$('status').textContent='本机统计数据已重置'};
+$('share').onclick=async()=>{const r=await rpc('post');const json=r.json;report=JSON.parse(json);$('json').textContent=json;$('meta').textContent=`${new TextEncoder().encode(json).length} 字节 · 仅聚合计数与匿名代号 · 不包含任务内容`;$('preview').hidden=false;$('post').onclick=async()=>{try{await navigator.clipboard.writeText(json)}catch{}$('status').textContent='已尝试复制。请在新页面粘贴 JSON，检查后自行发布。';window.open(r.url,'_blank','noopener,noreferrer')}};
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('json').textContent);$('status').textContent='已复制统计 JSON'}catch{$('status').textContent='无法访问剪贴板，请手动复制预览内容'}};
+$('close').onclick=()=>{$('preview').hidden=true};load();
+</script></body></html>

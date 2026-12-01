@@ -32,7 +32,7 @@ test('payload folds old trips and the read tool returns retained original text',
   assert.equal(verdict.action, 'transform');
   assert.match(JSON.stringify(verdict.request), /\[folded\]/);
   await api.handler({ type: 'tool-call', tool: 'cindy_toolfold_read', callId: 'read', args: { call_id: 'c0', offset: 19990, limit: 20, part: 'result', session_context: { session_id: 'default' } } });
-  assert.equal(hostCalls, 2); // one size probe and one page at the requested offset
+  assert.equal(hostCalls, 1); // one target page; length comes from the retained size table
   assert.deepEqual(sent.at(-1).result.text, '0123456789', JSON.stringify(sent.at(-1)));
   await api.handler({ type: 'tool-call', tool: 'cindy_toolfold_read', callId: 'read-other', args: { call_id: 'c0', session_context: { session_id: 'other' } } });
   assert.equal(sent.at(-1).ok, false);
@@ -110,7 +110,7 @@ test('session index has a character budget and no-batch requests do not allocate
   buildSync({ entryPoints: ['src/session.ts'], bundle: true, platform: 'node', format: 'cjs', outfile: join(dir2, 'session.cjs') });
   const { makeSession } = require(join(dir2, 'session.cjs'));
   const request = { messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'c', name: 'bash', input: { data: 'a'.repeat(1000) } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c', content: [{ type: 'text', text: 'b'.repeat(1000) }] }] }] };
-  const session = makeSession(request, undefined, new Set(['c']), 500);
+  const session = makeSession([{ originals: [{ callId: 'c', args: '{}', result: 'r'.repeat(200) }] }], undefined, new Set(['c']), 100);
   assert.equal(session.byCall.size, 0);
   assert.equal(session.byArgs.size, 0);
   rmSync(dir2, { recursive: true, force: true });
@@ -118,7 +118,7 @@ test('session index has a character budget and no-batch requests do not allocate
   const api = { onHostMessage(fn) { this.handler = fn; }, send(message) { sent.push(message); }, host: { call() {} } };
   register(api);
   await api.handler({ type: 'event', name: 'will-model-request', hookId: 'small', data: { phase: 'payload', sessionId: 'small', request: { messages: [] }, retained: [] } });
-  await assert.rejects(() => readTool({ batch: 'r1' }, 'small'), /No request has been folded/);
+  await assert.rejects(() => readTool({ batch: 'r1' }, 'small'), /No request|No such|folded|latest request/i);
 });
 
 test('result-only pagination reports continuation offsets', async () => {

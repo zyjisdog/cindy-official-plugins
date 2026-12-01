@@ -31,6 +31,8 @@ export interface TripInfo {
   tail: string;
   /** Index of the assistant message / item that issued the call. Folding keeps a tail of turns intact. */
   turn: number;
+  /** Original text for the read-back index, captured by the same pairing as planning. */
+  original?: { args: string; result: string };
   /** A call without a result cannot be folded: removing one side would break pairing. */
   complete: boolean;
   /** False when the result carries an image or another block we must not drop. */
@@ -55,8 +57,19 @@ export type Sizes = ReadonlyMap<string, number>;
 
 const RETAINED_RE = /^__cindy_retained__:(.+)$/;
 
-function serializedArgsChars(value: unknown): number {
-  try { return value === undefined ? 0 : JSON.stringify(value).length; } catch { return 0; }
+function serializedArgsChars(value: unknown, sizes?: Sizes): number {
+  try {
+    if (value === undefined) return 0;
+    let normalized = value;
+    if (typeof value === 'string') {
+      try { normalized = JSON.parse(value); } catch { /* plain text arguments */ }
+    }
+    const text = JSON.stringify(normalized);
+    return text.replace(/"__cindy_retained__:([A-Za-z0-9_-]+)"/g, (token, id: string) => {
+      const size = sizes?.get(id);
+      return size === undefined ? token : ' '.repeat(Math.max(0, size - token.length));
+    }).length - 2;
+  } catch { return 0; }
 }
 
 function stringChars(text: string, sizes: Sizes): number {
@@ -194,6 +207,7 @@ function anthropicTrips(request: Json, sizes: Sizes): TripInfo[] {
       turn: site.call.msg,
       complete: !!result,
       textOnly: isObject(result) ? resultBlocksAreText(result.content) : true,
+      original: { args: JSON.stringify(call.input ?? null), result: textOf(result?.content) },
     });
   }
   return trips;
@@ -215,17 +229,17 @@ function responsesTrips(request: Json, sizes: Sizes): TripInfo[] {
     const call = isObject(items[site.call]) ? items[site.call] as Json : null;
     if (!call || site.call < 0) continue;
     const result = site.result !== undefined && isObject(items[site.result]) ? items[site.result] as Json : null;
-    const rawArgs = typeof call.arguments === 'string' ? call.arguments : typeof call.input === 'string' ? call.input : '';
     trips.push({
       callId,
       name: typeof call.name === 'string' ? call.name : '',
-      argsChars: stringChars(rawArgs, sizes),
+      argsChars: serializedArgsChars(call.arguments ?? call.input),
       resultChars: stringChars(bodyText(result?.output), sizes),
       isError: false,
       tail: '',
       turn: turnOf.get(site.call) ?? 0,
       complete: !!result,
       textOnly: result ? resultBlocksAreText(result.output) : true,
+      original: { args: call.arguments ?? call.input, result: bodyText(result?.output) },
     });
   }
   return trips;
@@ -273,13 +287,14 @@ function chatTrips(request: Json, sizes: Sizes): TripInfo[] {
     trips.push({
       callId,
       name: typeof fn.name === 'string' ? fn.name : '',
-      argsChars: typeof fn.arguments === 'string' ? fn.arguments.length : 0,
+      argsChars: typeof fn.arguments === 'undefined' ? 0 : serializedArgsChars(fn.arguments, sizes),
       resultChars: stringChars(body, sizes),
       isError: false,
       tail: '',
       turn: site.msg,
       complete: !!result,
       textOnly: isObject(result) ? resultBlocksAreText(result.content) : true,
+      original: { args: typeof fn.arguments === 'string' ? fn.arguments : '', result: body },
     });
   }
   return trips;
@@ -316,8 +331,10 @@ function geminiSites(request: Json): Map<string, GeminiSite> {
           ? result.id
           : pending.findIndex(entry => entry.name === name);
         if (typeof id !== 'string' && !(typeof id === 'number' && id >= 0)) continue;
-        const match = id >= 0 ? pending.splice(id, 1)[0] : pending.shift();
+        if (typeof id === 'string' && !pending.some(entry => entry.id === id)) continue;
+        const match = typeof id === 'string' ? pending.find(entry => entry.id === id) : pending[id];
         if (!match) continue;
+        pending.splice(pending.indexOf(match), 1);
         const site = sites.get(match.id) ?? { msg: -1, part: -1 };
         site.result = { msg, part };
         sites.set(match.id, site);
@@ -350,13 +367,14 @@ function geminiTrips(request: Json, sizes: Sizes): TripInfo[] {
     trips.push({
       callId,
       name: typeof fn.name === 'string' ? fn.name : '',
-      argsChars: typeof fn.args === 'undefined' ? 0 : serializedArgsChars(fn.args),
+      argsChars: typeof fn.args === 'undefined' ? 0 : serializedArgsChars(fn.args, sizes),
       resultChars: stringChars(body, sizes),
       isError: false,
       tail: '',
       turn: site.msg,
       complete: !!site.result,
       textOnly,
+      original: { args: JSON.stringify(fn.args ?? null), result: body },
     });
   }
   return trips;
