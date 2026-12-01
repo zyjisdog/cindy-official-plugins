@@ -55,6 +55,10 @@ export type Sizes = ReadonlyMap<string, number>;
 
 const RETAINED_RE = /^__cindy_retained__:(.+)$/;
 
+function serializedArgsChars(value: unknown): number {
+  try { return value === undefined ? 0 : JSON.stringify(value).length; } catch { return 0; }
+}
+
 function stringChars(text: string, sizes: Sizes): number {
   const token = RETAINED_RE.exec(text)?.[1];
   return token === undefined ? text.length : (sizes.get(token) ?? text.length);
@@ -178,7 +182,7 @@ function anthropicTrips(request: Json, sizes: Sizes): TripInfo[] {
     const resultMessage = site.result ? (request.messages as unknown[])[site.result.msg] : null;
     const result = site.result && isObject(resultMessage) && Array.isArray((resultMessage as Json).content)
       ? ((resultMessage as Json).content as unknown[])[site.result.block] : null;
-    const argsChars = typeof call.input === 'undefined' ? 0 : jsonChars(call.input, sizes);
+    const argsChars = serializedArgsChars(call.input);
     trips.push({
       callId,
       name: typeof call.name === 'string' ? call.name : '',
@@ -331,7 +335,7 @@ function geminiTrips(request: Json, sizes: Sizes): TripInfo[] {
     trips.push({
       callId,
       name: typeof fn.name === 'string' ? fn.name : '',
-      argsChars: typeof fn.args === 'undefined' ? 0 : jsonChars(fn.args, sizes),
+      argsChars: typeof fn.args === 'undefined' ? 0 : serializedArgsChars(fn.args),
       resultChars: stringChars(body, sizes),
       isError: false,
       tail: '',
@@ -410,6 +414,13 @@ function foldAnthropic(request: Json, plan: FoldPlan): Json {
     dropBlock(site.call.msg, site.call.block);
     dropBlock(site.result.msg, site.result.block);
     dropReasoning(messages[site.call.msg], 'content', isAnthropicReasoning, block => dropBlock(site.call.msg, block));
+    for (let previous = site.call.msg - 1; previous >= 0; previous -= 1) {
+      const message = messages[previous];
+      if (!isObject(message) || message.role !== 'assistant' || !Array.isArray(message.content)) break;
+      const blocks = message.content as unknown[];
+      if (!blocks.every(block => isObject(block) && isAnthropicReasoning(block))) break;
+      for (let index = 0; index < blocks.length; index += 1) dropBlock(previous, index);
+    }
   }
   for (const [callId, text] of record) {
     const site = sites.get(callId);
@@ -426,7 +437,16 @@ function foldAnthropic(request: Json, plan: FoldPlan): Json {
     const message = messages[site.call.msg];
     if (!isObject(message) || !Array.isArray(message.content)) continue;
     const block = (message.content as unknown[])[site.call.block];
-    if (isObject(block)) block.input = foldedArguments(callId);
+    if (isObject(block)) {
+      block.input = foldedArguments(callId);
+      const results = (message.content as unknown[]).map((candidate, index) => ({ candidate, index }))
+        .filter(({ candidate }) => isObject(candidate) && candidate.type === 'toolResult');
+      if (results.length > 0 && results.every(({ candidate }) =>
+        isObject(candidate) && typeof candidate.toolCallId === 'string' && drop.has(candidate.toolCallId))) {
+        for (const { index } of results) dropBlock(site.call.msg, index);
+      }
+    }
+    dropReasoning(message, 'content', isAnthropicReasoning, block => dropBlock(site.call.msg, block));
   }
 
   for (const [msg, blocks] of removals) {

@@ -1,8 +1,8 @@
 import { planFold, sizesFrom, tripViews } from './planner';
 import { listTrips } from './wire';
-import { makeSession } from './session';
+import { makeSession, type FoldSession } from './session';
 
-const sessions = new Map<string, { request: unknown; trips: never[] }>();
+const sessions = new Map<string, FoldSession>();
 const key = (sessionId?: unknown) => typeof sessionId === 'string' && sessionId ? sessionId : 'default';
 
 export function fold(request: unknown, retained: unknown, limits?: unknown, sessionId?: unknown) {
@@ -51,7 +51,11 @@ export async function readTool(args: Record<string, unknown>, sessionId?: unknow
     }
     return { call_id: callId, text: chunks.join(''), offset, limit };
   }
-  if (callId) return { call_id: callId, text: (trip ?? '').slice(offset, offset + limit), offset, limit };
+  if (callId) {
+    const call = typeof args.part === 'string' && args.part === 'result' ? '' : current.byArgs.get(callId) ?? '';
+    const text = call + (trip ?? '');
+    return { call_id: callId, text: text.slice(offset, offset + limit), offset, limit };
+  }
 }
 
 export function register(api: any) {

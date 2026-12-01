@@ -169,6 +169,13 @@ function planHistory(trips, limits = DEFAULT_LIMITS) {
 var LIST_KEY = { anthropic: "messages", responses: "input", chat: "messages", gemini: "contents" };
 var isObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 var RETAINED_RE = /^__cindy_retained__:(.+)$/;
+function serializedArgsChars(value) {
+  try {
+    return value === void 0 ? 0 : JSON.stringify(value).length;
+  } catch {
+    return 0;
+  }
+}
 function stringChars(text2, sizes) {
   const token = RETAINED_RE.exec(text2)?.[1];
   return token === void 0 ? text2.length : sizes.get(token) ?? text2.length;
@@ -183,16 +190,6 @@ function textChars(value, sizes) {
     else if (typeof block.content === "string") chars += stringChars(block.content, sizes);
   }
   return chars;
-}
-function jsonChars(value, sizes) {
-  if (typeof value === "string") return stringChars(value, sizes) + 2;
-  if (typeof value === "number" || typeof value === "boolean") return String(value).length;
-  if (value === null || value === void 0) return 4;
-  if (Array.isArray(value)) {
-    return value.reduce((sum, item) => sum + jsonChars(item, sizes), 2) + Math.max(0, value.length - 1);
-  }
-  const entries = Object.entries(value);
-  return entries.reduce((sum, [key2, item]) => sum + key2.length + 3 + jsonChars(item, sizes), 2) + Math.max(0, entries.length - 1);
 }
 function bodyText(value) {
   if (typeof value === "string") return value;
@@ -268,7 +265,7 @@ function anthropicTrips(request, sizes) {
     if (!isObject(call) || site.call.msg < 0) continue;
     const resultMessage = site.result ? request.messages[site.result.msg] : null;
     const result = site.result && isObject(resultMessage) && Array.isArray(resultMessage.content) ? resultMessage.content[site.result.block] : null;
-    const argsChars = typeof call.input === "undefined" ? 0 : jsonChars(call.input, sizes);
+    const argsChars = serializedArgsChars(call.input);
     trips.push({
       callId,
       name: typeof call.name === "string" ? call.name : "",
@@ -405,7 +402,7 @@ function geminiTrips(request, sizes) {
     trips.push({
       callId,
       name: typeof fn.name === "string" ? fn.name : "",
-      argsChars: typeof fn.args === "undefined" ? 0 : jsonChars(fn.args, sizes),
+      argsChars: typeof fn.args === "undefined" ? 0 : serializedArgsChars(fn.args),
       resultChars: stringChars(body, sizes),
       isError: false,
       tail: "",
@@ -474,6 +471,13 @@ function foldAnthropic(request, plan) {
     dropBlock(site.call.msg, site.call.block);
     dropBlock(site.result.msg, site.result.block);
     dropReasoning(messages[site.call.msg], "content", isAnthropicReasoning, (block) => dropBlock(site.call.msg, block));
+    for (let previous = site.call.msg - 1; previous >= 0; previous -= 1) {
+      const message = messages[previous];
+      if (!isObject(message) || message.role !== "assistant" || !Array.isArray(message.content)) break;
+      const blocks = message.content;
+      if (!blocks.every((block) => isObject(block) && isAnthropicReasoning(block))) break;
+      for (let index = 0; index < blocks.length; index += 1) dropBlock(previous, index);
+    }
   }
   for (const [callId, text2] of record) {
     const site = sites.get(callId);
@@ -490,7 +494,14 @@ function foldAnthropic(request, plan) {
     const message = messages[site.call.msg];
     if (!isObject(message) || !Array.isArray(message.content)) continue;
     const block = message.content[site.call.block];
-    if (isObject(block)) block.input = foldedArguments(callId);
+    if (isObject(block)) {
+      block.input = foldedArguments(callId);
+      const results = message.content.map((candidate, index) => ({ candidate, index })).filter(({ candidate }) => isObject(candidate) && candidate.type === "toolResult");
+      if (results.length > 0 && results.every(({ candidate }) => isObject(candidate) && typeof candidate.toolCallId === "string" && drop.has(candidate.toolCallId))) {
+        for (const { index } of results) dropBlock(site.call.msg, index);
+      }
+    }
+    dropReasoning(message, "content", isAnthropicReasoning, (block2) => dropBlock(site.call.msg, block2));
   }
   for (const [msg, blocks] of removals) {
     const message = messages[msg];
@@ -714,11 +725,31 @@ function text(value) {
 }
 function makeSession(request, previous) {
   const byCall = new Map(previous?.byCall ?? []);
+  const byArgs = new Map(previous?.byArgs ?? []);
   const byBatch = new Map(previous?.byBatch ?? []);
   const walk = (value, batch) => {
     if (Array.isArray(value)) return value.forEach((item2) => walk(item2, batch));
     if (!value || typeof value !== "object") return;
     const item = value;
+    if (typeof item.type === "string" && /tool.use|function.call/i.test(item.type) && typeof item.id === "string" && item.id) {
+      byArgs.set(item.id, text(item.input ?? item.arguments));
+    } else if (Array.isArray(item.tool_calls)) {
+      for (const call of item.tool_calls) {
+        const entry = call;
+        const fn = entry.function;
+        if (typeof entry.id === "string") byArgs.set(entry.id, text(fn?.arguments));
+      }
+    } else if (typeof item.type === "string" && item.type === "function_call" && typeof item.call_id === "string") {
+      byArgs.set(item.call_id, text(item.arguments));
+    } else if (item.functionCall && typeof item.functionCall === "object" && typeof item.id === "string") {
+      byArgs.set(item.id, text(item.functionCall.args));
+    }
+    if (Array.isArray(item.parts)) {
+      for (const part of item.parts) {
+        const fn = part?.functionCall;
+        if (typeof fn?.id === "string") byArgs.set(fn.id, text(fn.args));
+      }
+    }
     let ids = batch;
     if (typeof item.text === "string" && item.text.startsWith("[folded]")) {
       ids = [...item.text.matchAll(/\{"call_id":"([^"]+)"/g)].map((match) => match[1]);
@@ -743,7 +774,7 @@ function makeSession(request, previous) {
     }
   };
   walk(request);
-  return { request, byCall, byBatch };
+  return { request, byCall, byBatch, byArgs };
 }
 
 // src/main.ts
@@ -794,7 +825,11 @@ async function readTool(args, sessionId) {
     }
     return { call_id: callId, text: chunks.join(""), offset, limit };
   }
-  if (callId) return { call_id: callId, text: (trip ?? "").slice(offset, offset + limit), offset, limit };
+  if (callId) {
+    const call = typeof args.part === "string" && args.part === "result" ? "" : current.byArgs.get(callId) ?? "";
+    const text2 = call + (trip ?? "");
+    return { call_id: callId, text: text2.slice(offset, offset + limit), offset, limit };
+  }
 }
 function register(api) {
   globalThis.cindy = api;

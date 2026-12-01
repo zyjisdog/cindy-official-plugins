@@ -63,6 +63,8 @@ for (const [format, fixture] of Object.entries(fixtures)) {
     assert.match(JSON.stringify(verdict.request), /\[folded\]/);
     await api.handler({ type: 'tool-call', tool: 'read', callId: 'read', sessionId: format, args: { call_id: 'c0' } });
     assert.equal(sent.at(-1).ok, true, JSON.stringify(sent.at(-1)));
+    assert.equal(sent.at(-1).result.text, '{"command":"echo 0"}' + original);
+    await api.handler({ type: 'tool-call', tool: 'read', callId: 'read-result', sessionId: format, args: { call_id: 'c0', part: 'result' } });
     assert.equal(sent.at(-1).result.text, original);
   });
 }

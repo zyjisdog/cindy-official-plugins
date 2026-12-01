@@ -1,6 +1,6 @@
 import type { Json } from './core';
 
-export interface FoldSession { request: Json; byCall: Map<string, string>; byBatch: Map<string, string[]>; }
+export interface FoldSession { request: Json; byCall: Map<string, string>; byBatch: Map<string, string[]>; byArgs: Map<string, string>; }
 
 function text(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -10,11 +10,31 @@ function text(value: unknown): string {
 
 export function makeSession(request: Json, previous?: FoldSession): FoldSession {
   const byCall = new Map(previous?.byCall ?? []);
+  const byArgs = new Map(previous?.byArgs ?? []);
   const byBatch = new Map(previous?.byBatch ?? []);
   const walk = (value: unknown, batch?: string[]): void => {
     if (Array.isArray(value)) return value.forEach(item => walk(item, batch));
     if (!value || typeof value !== 'object') return;
     const item = value as Record<string, unknown>;
+    if (typeof item.type === 'string' && /tool.use|function.call/i.test(item.type) && typeof item.id === 'string' && item.id) {
+      byArgs.set(item.id, text(item.input ?? item.arguments));
+    } else if (Array.isArray(item.tool_calls)) {
+      for (const call of item.tool_calls) {
+        const entry = call as Record<string, unknown>;
+        const fn = entry.function as Record<string, unknown> | undefined;
+        if (typeof entry.id === 'string') byArgs.set(entry.id, text(fn?.arguments));
+      }
+    } else if (typeof item.type === 'string' && item.type === 'function_call' && typeof item.call_id === 'string') {
+      byArgs.set(item.call_id, text(item.arguments));
+    } else if (item.functionCall && typeof item.functionCall === 'object' && typeof item.id === 'string') {
+      byArgs.set(item.id, text((item.functionCall as Record<string, unknown>).args));
+    }
+    if (Array.isArray(item.parts)) {
+      for (const part of item.parts) {
+        const fn = (part as Record<string, unknown>)?.functionCall as Record<string, unknown> | undefined;
+        if (typeof fn?.id === 'string') byArgs.set(fn.id, text(fn.args));
+      }
+    }
     let ids = batch;
     if (typeof item.text === 'string' && item.text.startsWith('[folded]')) {
       ids = [...item.text.matchAll(/\{"call_id":"([^"]+)"/g)].map(match => match[1]);
@@ -37,5 +57,5 @@ export function makeSession(request: Json, previous?: FoldSession): FoldSession 
     }
   };
   walk(request);
-  return { request, byCall, byBatch };
+  return { request, byCall, byBatch, byArgs };
 }
