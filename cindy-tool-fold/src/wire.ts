@@ -15,9 +15,9 @@
 
 import { foldedArguments, lastLine, textOf } from './core';
 
-export type WireFormat = 'anthropic' | 'responses' | 'chat' | 'gemini' | 'pi';
+export type WireFormat = 'anthropic' | 'responses' | 'chat' | 'gemini';
 
-const LIST_KEY: Record<WireFormat, string> = { anthropic: 'messages', responses: 'input', chat: 'messages', gemini: 'contents', pi: 'messages' };
+const LIST_KEY: Record<WireFormat, string> = { anthropic: 'messages', responses: 'input', chat: 'messages', gemini: 'contents' };
 
 export interface TripInfo {
   callId: string;
@@ -112,7 +112,6 @@ function resultBlocksAreText(value: unknown): boolean {
 
 export function detectFormat(request: Json): WireFormat | null {
   if (Array.isArray(request.contents)) return 'gemini';
-  if (Array.isArray(request.messages) && (request.messages as unknown[]).some(message => isObject(message) && message.role === 'toolResult')) return 'pi';
   if (Array.isArray(request.input)) return 'responses';
   if (!Array.isArray(request.messages)) return null;
   // OpenAI chat keeps results in `role: 'tool'` messages keyed by `tool_call_id`.
@@ -370,77 +369,8 @@ function textBodyOf(response: unknown): string {
   return Array.isArray(response.parts) ? bodyText(response.parts) : '';
 }
 
-/** Pi's internal messages; the bridge normally converts these to the provider wire first. */
-function piTrips(request: Json, sizes: Sizes): TripInfo[] {
-  const messages = Array.isArray(request.messages) ? request.messages as unknown[] : [];
-  const results = new Map<string, { index: number; message: Json }>();
-  messages.forEach((message, index) => {
-    if (isObject(message) && message.role === 'toolResult' && typeof message.toolCallId === 'string') {
-      results.set(message.toolCallId, { index, message });
-    }
-  });
-  const trips: TripInfo[] = [];
-  messages.forEach((message, index) => {
-    if (!isObject(message) || message.role !== 'assistant' || !Array.isArray(message.content)) return;
-    for (const block of message.content as unknown[]) {
-      if (!isObject(block) || block.type !== 'toolCall' || typeof block.id !== 'string') continue;
-      const found = results.get(block.id);
-      const result = found?.message;
-      const body = result ? textOf(result.content) : '';
-      trips.push({
-        callId: block.id,
-        name: typeof block.name === 'string' ? block.name : '',
-        argsChars: isObject(block.arguments) ? JSON.stringify(block.arguments).length : stringChars(textOf(block.arguments), sizes),
-        resultChars: result ? (typeof result.content === 'string' ? stringChars(result.content, sizes) : textChars(result.content, sizes)) : 0,
-        isError: result?.isError === true,
-        tail: result?.isError === true ? lastLine(body) : '',
-        turn: index,
-        complete: found !== undefined,
-        textOnly: result === undefined || resultBlocksAreText(result.content),
-      });
-    }
-  });
-  return trips;
-}
-
-function foldPi(request: Json, plan: FoldPlan): Json {
-  const messages = request.messages as unknown[];
-  const drop = new Set(plan.drop);
-  const records = new Map(plan.record.map(entry => [entry.callId, entry.text]));
-  const pointers = new Set(plan.pointers);
-  const kept = messages.filter(message => {
-    if (!isObject(message)) return true;
-    if (message.role === 'toolResult') return !drop.has(String(message.toolCallId ?? ''));
-    if (message.role === 'assistant' && Array.isArray(message.content)) {
-      message.content = (message.content as unknown[]).filter(block => {
-        if (!isObject(block) || block.type !== 'toolCall') return !drop.has('');
-        return !drop.has(String(block.id));
-      });
-      return (message.content as unknown[]).length > 0;
-    }
-    return true;
-  });
-  for (const message of kept) {
-    if (!isObject(message)) continue;
-    if (message.role === 'toolResult') {
-      const text = records.get(String(message.toolCallId ?? ''));
-      if (text !== undefined) message.content = [{ type: 'text', text }];
-    } else if (message.role === 'assistant' && Array.isArray(message.content)) {
-      message.content = (message.content as unknown[]).map(block => {
-        if (!isObject(block) || block.type !== 'toolCall') return block;
-        const copy = { ...block };
-        if (pointers.has(String(copy.id))) copy.arguments = foldedArguments(String(copy.id));
-        return copy;
-      });
-    }
-  }
-  request.messages = kept;
-  return request;
-}
-
 export function listTrips(request: Json, sizes: Sizes = new Map()): TripInfo[] {
   const format = detectFormat(request);
-  if (format === 'pi') return piTrips(request, sizes);
   if (format === 'anthropic') return anthropicTrips(request, sizes);
   if (format === 'responses') return responsesTrips(request, sizes);
   if (format === 'chat') return chatTrips(request, sizes);
@@ -464,7 +394,6 @@ const FOLDERS: Record<WireFormat, (request: Json, plan: FoldPlan) => Json> = {
   responses: foldResponses,
   chat: foldChat,
   gemini: foldGemini,
-  pi: foldPi,
 };
 
 function foldAnthropic(request: Json, plan: FoldPlan): Json {
@@ -622,7 +551,6 @@ function foldGemini(request: Json, plan: FoldPlan): Json {
     part.functionResponse.response = { output: entry.text };
   }
   for (const callId of plan.pointers) {
-    if (plan.record.some(entry => entry.callId === callId)) continue;
     const site = sites.get(callId);
     if (!site) continue;
     const owner = contents[site.msg];

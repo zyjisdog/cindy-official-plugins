@@ -50,52 +50,79 @@ test('payload failures skip optimization without blocking the request', async ()
 });
 
 function makeEngineHistory(format) {
-  const messages = [{ role: 'user', content: 'Please run 36 checks.' }];
-  const input = [{ role: 'user', content: [{ type: 'input_text', text: 'Please run 36 checks.' }] }];
-  for (let i = 1; i <= 36; i += 1) {
-    const args = JSON.stringify({ check: i, data: 'x'.repeat(1100) });
-    const output = `result-${i}:` + 'y'.repeat(1100);
-    if (format === 'claude') {
-      messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: `c${i}`, name: 'bash', input: { check: i, data: 'x'.repeat(1100) } }] });
-      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `c${i}`, content: [{ type: 'text', text: output }] }] });
-    } else if (format === 'pi') {
-      messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: `c${i}`, name: 'bash', arguments: { check: i, data: 'x'.repeat(1100) } }] });
-      messages.push({ role: 'toolResult', toolCallId: `c${i}`, toolName: 'bash', content: [{ type: 'text', text: output }] });
-    } else {
+  const text = 'Please run 36 checks.';
+  if (format === 'responses') {
+    const input = [{ role: 'user', content: [{ type: 'input_text', text }] }];
+    for (let i = 1; i <= 36; i += 1) {
+      const args = JSON.stringify({ check: i, data: 'x'.repeat(1100) });
+      const output = `result-${i}:` + 'y'.repeat(1100);
       input.push({ type: 'custom_tool_call', call_id: `c${i}`, name: 'bash', input: args });
       input.push({ type: 'custom_tool_call_output', call_id: `c${i}`, output: [{ type: 'input_text', text: output }] });
     }
+    return { input };
   }
-  return format === 'codex' ? { input } : { messages };
+  if (format === 'chat') {
+    const messages = [{ role: 'user', content: text }];
+    for (let i = 1; i <= 36; i += 1) {
+      const args = JSON.stringify({ check: i, data: 'x'.repeat(1100) });
+      messages.push({ role: 'assistant', content: null, tool_calls: [{ id: `c${i}`, type: 'function', function: { name: 'bash', arguments: args } }] });
+      messages.push({ role: 'tool', tool_call_id: `c${i}`, content: `result-${i}:` + 'y'.repeat(1100) });
+    }
+    return { messages };
+  }
+  if (format === 'gemini') {
+    const contents = [{ role: 'user', parts: [{ text }] }];
+    for (let i = 1; i <= 36; i += 1) {
+      contents.push({ role: 'model', parts: [{ functionCall: { id: `c${i}`, name: 'bash', args: { check: i, data: 'x'.repeat(1100) } } }] });
+      contents.push({ role: 'user', parts: [{ functionResponse: { id: `c${i}`, name: 'bash', response: { output: `result-${i}:` + 'y'.repeat(1100) } } }] });
+    }
+    return { contents };
+  }
+  const messages = [{ role: 'user', content: text }];
+  for (let i = 1; i <= 36; i += 1) {
+    messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: `c${i}`, name: 'bash', input: { check: i, data: 'x'.repeat(1100) } }] });
+    messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `c${i}`, content: [{ type: 'text', text: `result-${i}:` + 'y'.repeat(1100) }] }] });
+  }
+  return { messages };
 }
 
 function visibleText(request, format) {
-  const blockText = (block) => Array.isArray(block?.content)
-    ? block.content.map((part) => part.text ?? '').join('')
-    : String(block?.text ?? block?.input ?? block?.content ?? '');
-  if (format === 'codex') {
+  if (format === 'responses') {
     return request.input.map((item) => {
-      if (item.content) return blockText(item);
+      if (item.content) return item.content.map((part) => part.text).join('');
       const body = item.output ?? item.input;
       return Array.isArray(body) ? body.map((part) => part.text).join('') : typeof body === 'string' ? body : '';
     }).join('\n');
   }
+  if (format === 'chat') {
+    return request.messages.map((message) => {
+      const calls = message.tool_calls?.map((call) => call.function.arguments).join('') ?? '';
+      return String(message.content ?? '') + calls;
+    }).join('\n');
+  }
+  if (format === 'gemini') {
+    return request.contents.map((entry) => entry.parts.map((part) => {
+      if (part.text !== undefined) return part.text;
+      if (part.functionCall) return JSON.stringify(part.functionCall.args);
+      if (part.functionResponse) return part.functionResponse.response.output;
+      return '';
+    }).join('')).join('\n');
+  }
+  const blockText = (block) => Array.isArray(block?.content)
+    ? block.content.map((part) => part.text ?? '').join('')
+    : String(block?.text ?? block?.input ?? block?.content ?? '');
   return request.messages.map((message) => {
     const content = Array.isArray(message.content) ? message.content : [{ type: 'text', text: message.content }];
-    return content.map((block) => block?.type === 'tool_use'
-      ? JSON.stringify(block.input)
-      : format === 'pi' && block?.type === 'toolCall'
-        ? (typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? block.input ?? {}))
-        : blockText(block)).join('');
+    return content.map((block) => block?.type === 'tool_use' ? JSON.stringify(block.input) : blockText(block)).join('');
   }).join('\n');
 }
 
-test('claude, pi and codex produce the same visible projection and read back originals', async () => {
+test('four provider endpoints produce the same visible projection and read back originals', async () => {
   let verdict;
   const plugin = { onHostMessage(fn) { this.handler = fn; }, send(value) { verdict = value; }, host: { call() {} } };
   register(plugin);
   const projections = {};
-  for (const format of ['claude', 'pi', 'codex']) {
+  for (const format of ['anthropic', 'responses', 'chat', 'gemini']) {
     await globalThis.cindy.handler({ type: 'event', name: 'will-model-request', hookId: `fold-${format}`, data: { phase: 'payload', request: makeEngineHistory(format), sessionId: `request-${format}` } });
     assert.equal(verdict.action, 'transform', format);
     const request = verdict.request;
@@ -107,8 +134,9 @@ test('claude, pi and codex produce the same visible projection and read back ori
       assert.equal(read.text, `result-${i}:` + 'y'.repeat(1100));
     }
   }
-  assertSameVisible(projections.claude, projections.pi, 'claude vs pi');
-  assertSameVisible(projections.pi, projections.codex, 'pi vs codex');
+  for (const format of ['responses', 'chat', 'gemini']) {
+    assertSameVisible(projections.anthropic, projections[format], `anthropic vs ${format}`);
+  }
 });
 
 function assertSameVisible(actual, expected, label) {

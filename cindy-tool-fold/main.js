@@ -166,7 +166,7 @@ function planHistory(trips, limits = DEFAULT_LIMITS) {
 }
 
 // src/wire.ts
-var LIST_KEY = { anthropic: "messages", responses: "input", chat: "messages", gemini: "contents", pi: "messages" };
+var LIST_KEY = { anthropic: "messages", responses: "input", chat: "messages", gemini: "contents" };
 var isObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 var RETAINED_RE = /^__cindy_retained__:(.+)$/;
 function serializedArgsChars(value) {
@@ -210,7 +210,6 @@ function resultBlocksAreText(value) {
 }
 function detectFormat(request) {
   if (Array.isArray(request.contents)) return "gemini";
-  if (Array.isArray(request.messages) && request.messages.some((message) => isObject(message) && message.role === "toolResult")) return "pi";
   if (Array.isArray(request.input)) return "responses";
   if (!Array.isArray(request.messages)) return null;
   const isChat = request.messages.some(
@@ -432,74 +431,8 @@ function textBodyOf(response) {
   if (typeof response.content === "string") return response.content;
   return Array.isArray(response.parts) ? bodyText(response.parts) : "";
 }
-function piTrips(request, sizes) {
-  const messages = Array.isArray(request.messages) ? request.messages : [];
-  const results = /* @__PURE__ */ new Map();
-  messages.forEach((message, index) => {
-    if (isObject(message) && message.role === "toolResult" && typeof message.toolCallId === "string") {
-      results.set(message.toolCallId, { index, message });
-    }
-  });
-  const trips = [];
-  messages.forEach((message, index) => {
-    if (!isObject(message) || message.role !== "assistant" || !Array.isArray(message.content)) return;
-    for (const block of message.content) {
-      if (!isObject(block) || block.type !== "toolCall" || typeof block.id !== "string") continue;
-      const found = results.get(block.id);
-      const result = found?.message;
-      const body = result ? textOf(result.content) : "";
-      trips.push({
-        callId: block.id,
-        name: typeof block.name === "string" ? block.name : "",
-        argsChars: isObject(block.arguments) ? JSON.stringify(block.arguments).length : stringChars(textOf(block.arguments), sizes),
-        resultChars: result ? typeof result.content === "string" ? stringChars(result.content, sizes) : textChars(result.content, sizes) : 0,
-        isError: result?.isError === true,
-        tail: result?.isError === true ? lastLine(body) : "",
-        turn: index,
-        complete: found !== void 0,
-        textOnly: result === void 0 || resultBlocksAreText(result.content)
-      });
-    }
-  });
-  return trips;
-}
-function foldPi(request, plan) {
-  const messages = request.messages;
-  const drop = new Set(plan.drop);
-  const records = new Map(plan.record.map((entry) => [entry.callId, entry.text]));
-  const pointers = new Set(plan.pointers);
-  const kept = messages.filter((message) => {
-    if (!isObject(message)) return true;
-    if (message.role === "toolResult") return !drop.has(String(message.toolCallId ?? ""));
-    if (message.role === "assistant" && Array.isArray(message.content)) {
-      message.content = message.content.filter((block) => {
-        if (!isObject(block) || block.type !== "toolCall") return !drop.has("");
-        return !drop.has(String(block.id));
-      });
-      return message.content.length > 0;
-    }
-    return true;
-  });
-  for (const message of kept) {
-    if (!isObject(message)) continue;
-    if (message.role === "toolResult") {
-      const text2 = records.get(String(message.toolCallId ?? ""));
-      if (text2 !== void 0) message.content = [{ type: "text", text: text2 }];
-    } else if (message.role === "assistant" && Array.isArray(message.content)) {
-      message.content = message.content.map((block) => {
-        if (!isObject(block) || block.type !== "toolCall") return block;
-        const copy = { ...block };
-        if (pointers.has(String(copy.id))) copy.arguments = foldedArguments(String(copy.id));
-        return copy;
-      });
-    }
-  }
-  request.messages = kept;
-  return request;
-}
 function listTrips(request, sizes = /* @__PURE__ */ new Map()) {
   const format = detectFormat(request);
-  if (format === "pi") return piTrips(request, sizes);
   if (format === "anthropic") return anthropicTrips(request, sizes);
   if (format === "responses") return responsesTrips(request, sizes);
   if (format === "chat") return chatTrips(request, sizes);
@@ -519,8 +452,7 @@ var FOLDERS = {
   anthropic: foldAnthropic,
   responses: foldResponses,
   chat: foldChat,
-  gemini: foldGemini,
-  pi: foldPi
+  gemini: foldGemini
 };
 function foldAnthropic(request, plan) {
   const sites = anthropicSites(request);
@@ -669,7 +601,6 @@ function foldGemini(request, plan) {
     part.functionResponse.response = { output: entry.text };
   }
   for (const callId of plan.pointers) {
-    if (plan.record.some((entry) => entry.callId === callId)) continue;
     const site = sites.get(callId);
     if (!site) continue;
     const owner = contents[site.msg];
