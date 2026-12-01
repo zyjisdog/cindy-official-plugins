@@ -446,6 +446,15 @@ function foldTrips(request, plan) {
   const original = [...copy[LIST_KEY[format]] ?? []];
   FOLDERS[format](copy, plan);
   mergeAcrossGaps(copy, format, original);
+  if (format === "chat") {
+    const list = copy.messages;
+    if (Array.isArray(list)) copy.messages = list.filter((message) => {
+      if (!isObject(message) || message.role !== "assistant") return true;
+      if (Array.isArray(message.tool_calls) && message.tool_calls.length === 0) delete message.tool_calls;
+      if (Array.isArray(message.content) && message.content.length === 0) message.content = null;
+      return !(message.content == null && message.tool_calls == null);
+    });
+  }
   return copy;
 }
 var FOLDERS = {
@@ -648,9 +657,12 @@ function mergeAcrossGaps(request, format, original) {
     } else if (format === "chat") {
       const blocks = (message) => typeof message.content === "string" ? [{ type: "text", text: message.content }] : Array.isArray(message.content) ? message.content : [];
       prev.content = [...blocks(prev), ...blocks(item)];
+      if (blocks(prev).length === 0) prev.content = null;
       prev.tool_calls = [...prev.tool_calls ?? [], ...item.tool_calls ?? []];
+      if (prev.tool_calls.length === 0) delete prev.tool_calls;
     } else {
-      prev.content = [...prev.content ?? [], ...item.content ?? []];
+      const blocks = (message) => typeof message.content === "string" ? [{ type: "text", text: message.content }] : Array.isArray(message.content) ? message.content : [];
+      prev.content = [...blocks(prev), ...blocks(item)];
     }
   }
   request[LIST_KEY[format]] = out;
@@ -721,31 +733,40 @@ function text(value) {
   if (Array.isArray(value)) return value.map((block) => text(block?.text ?? block?.content ?? block?.output ?? "")).join("\n");
   return value == null ? "" : JSON.stringify(value);
 }
-function makeSession(request, previous) {
+function makeSession(request, previous, allowed) {
   const byCall = new Map(previous?.byCall ?? []);
   const byArgs = new Map(previous?.byArgs ?? []);
-  const byBatch = new Map(previous?.byBatch ?? []);
+  const byBatch = /* @__PURE__ */ new Map();
+  const keep = (id) => !allowed || allowed.has(id);
+  const setArg = (id, value) => {
+    if (typeof id === "string" && keep(id) && !byArgs.has(id)) byArgs.set(id, text(value));
+    if (byArgs.size > 4096) byArgs.delete(byArgs.keys().next().value);
+  };
+  const setCall = (id, value) => {
+    if (typeof id === "string" && keep(id) && !byCall.has(id)) byCall.set(id, text(value));
+    if (byCall.size > 4096) byCall.delete(byCall.keys().next().value);
+  };
   const walk = (value, batch) => {
     if (Array.isArray(value)) return value.forEach((item2) => walk(item2, batch));
     if (!value || typeof value !== "object") return;
     const item = value;
-    if (typeof item.type === "string" && /tool.use|function.call/i.test(item.type) && typeof item.id === "string" && item.id) {
-      if (!byArgs.has(item.id)) byArgs.set(item.id, text(item.input ?? item.arguments));
+    if (typeof item.type === "string" && /tool.use|function.call/i.test(item.type)) {
+      setArg(item.call_id ?? item.id, item.arguments ?? item.input ?? item.args);
     } else if (Array.isArray(item.tool_calls)) {
       for (const call of item.tool_calls) {
         const entry = call;
         const fn = entry.function;
-        if (typeof entry.id === "string" && !byArgs.has(entry.id)) byArgs.set(entry.id, text(fn?.arguments));
+        setArg(entry.id, fn?.arguments);
       }
-    } else if (typeof item.type === "string" && item.type === "function_call" && typeof item.call_id === "string" && !byArgs.has(item.call_id)) {
-      byArgs.set(item.call_id, text(item.arguments));
-    } else if (item.functionCall && typeof item.functionCall === "object" && typeof item.id === "string") {
-      byArgs.set(item.id, text(item.functionCall.args));
+    } else if (typeof item.type === "string" && item.type === "function_call") {
+      setArg(item.call_id ?? item.id, item.arguments ?? item.input ?? item.args);
+    } else if (item.functionCall && typeof item.functionCall === "object") {
+      setArg(item.id, item.functionCall.args);
     }
     if (Array.isArray(item.parts)) {
       for (const part of item.parts) {
         const fn = part?.functionCall;
-        if (typeof fn?.id === "string" && !byArgs.has(fn.id)) byArgs.set(fn.id, text(fn.args));
+        if (typeof fn?.id === "string") setArg(fn.id, fn.args);
       }
     }
     let ids = batch;
@@ -754,67 +775,60 @@ function makeSession(request, previous) {
       if (ids.length) byBatch.set(item.text.match(/read with cindy_toolfold_read\(\{"batch":"([^"]+)"/)?.[1] ?? "", ids);
     }
     if ((item.type === "function_call_output" || item.type === "custom_tool_call_output") && typeof item.call_id === "string") {
-      byCall.set(item.call_id, byCall.get(item.call_id) ?? text(item.output));
+      setCall(item.call_id, item.output);
     } else if (typeof item.type === "string" && /tool.result/i.test(item.type) && typeof item.tool_use_id === "string" || item.role === "toolResult" && typeof item.toolCallId === "string") {
       const id = typeof item.tool_use_id === "string" ? item.tool_use_id : String(item.toolCallId);
-      const value2 = text(item.content ?? item.output);
-      byCall.set(id, byCall.get(id) ?? value2);
+      setCall(id, item.content ?? item.output);
       if (ids) {
-        for (const id2 of ids) if (!byCall.has(id2)) byCall.set(id2, value2);
+        for (const id2 of ids) if (!byCall.has(id2)) setCall(id2, item.content ?? item.output);
       }
     } else if (item.role === "tool" && typeof item.tool_call_id === "string") {
-      byCall.set(item.tool_call_id, byCall.get(item.tool_call_id) ?? text(item.content));
+      setCall(item.tool_call_id, item.content);
     } else if (item.functionResponse && typeof item.functionResponse === "object") {
       const response = item.functionResponse;
       const id = String(response.id ?? response.name ?? "");
-      if (id && !byCall.has(id)) byCall.set(id, text(response.response && typeof response.response === "object" && "output" in response.response ? response.response.output : response.response));
+      if (id) setCall(id, response.response && typeof response.response === "object" && "output" in response.response ? response.response.output : response.response);
     } else {
       Object.values(item).forEach((child) => walk(child, ids));
     }
   };
   walk(request);
-  return { request, byCall, byBatch, byArgs };
+  return { byCall, byBatch, byArgs };
 }
 
 // src/main.ts
 var sessions = /* @__PURE__ */ new Map();
-function sessionInput(request) {
-  if (!Array.isArray(request?.messages) || !request.messages.some((message) => message?.role === "toolResult")) return request;
-  const messages = [];
-  const results = new Map(request.messages.filter((message) => message?.role === "toolResult").map((message) => [message.toolCallId, message]));
-  for (const message of request.messages) {
-    if (message?.role === "toolResult") continue;
-    if (message?.role !== "assistant" || !Array.isArray(message.content)) {
-      messages.push(message);
-      continue;
-    }
-    const calls = message.content.filter((block) => block?.type === "toolCall");
-    messages.push(message);
-    for (const block of calls) {
-      const result = results.get(block.id);
-      messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: block.id, content: result?.content ?? [], is_error: result?.isError === true }] });
-    }
-  }
-  return { ...request, messages };
-}
-var key = (sessionId) => typeof sessionId === "string" && sessionId ? sessionId : "default";
+var key = (sessionId) => {
+  if (typeof sessionId !== "string" || !sessionId) throw new Error("Missing host-minted session context.");
+  return sessionId;
+};
 function fold(request, retained, limits, sessionId) {
   const k = key(sessionId);
   const sizes = sizesFrom(retained);
   const result = planFold(request, sizes, limits);
-  const original = makeSession(sessionInput(request), sessions.get(k));
-  const next = makeSession(sessionInput(result.next), original);
   const trips = tripViews(listTrips(request, sizes));
+  const allowed = /* @__PURE__ */ new Set();
+  for (const batch of result.plan.batches) {
+    for (const index of batch.members) for (const call of trips[index]?.calls ?? []) allowed.add(call.id);
+    const anchor = trips[batch.anchor];
+    for (const call of anchor?.calls ?? []) allowed.add(call.id);
+    if (anchor?.calls.length) allowed.add(anchor.calls[anchor.calls.length - 1].id);
+  }
+  const original = makeSession(request, sessions.get(k), allowed);
+  const next = makeSession(result.next, original, allowed);
   for (const batch of result.plan.batches) {
     const members = [];
     for (const index of batch.members) for (const call of trips[index]?.calls ?? []) members.push(call.id);
     const batchId = batch.record.match(/read with cindy_toolfold_read\(\{"batch":"([^"]+)"/)?.[1];
     if (batchId) next.byBatch.set(batchId, members);
   }
+  sessions.delete(k);
   sessions.set(k, next);
+  while (sessions.size > 8) sessions.delete(sessions.keys().next().value);
   return result;
 }
 async function readTool(args, sessionId) {
+  if (!args.call_id && !args.batch) throw new Error("Provide call_id or batch.");
   const current = sessions.get(key(sessionId));
   if (!current) throw new Error("No request has been folded for this session yet.");
   const callId = String(args.call_id ?? "");
@@ -825,29 +839,41 @@ async function readTool(args, sessionId) {
   if (callId && trip === void 0) throw new Error("No such call in the latest request.");
   const offset = Math.max(0, Number(args.offset) || 0);
   const limit = Math.min(2e4, Math.max(1, Number(args.limit) || 2e4));
-  const retained = String(trip).match(/__cindy_retained__:([0-9a-f]{16})/);
   if (batchId) return { batch: batchId, calls: members };
-  if (retained) {
-    const chunks = [];
-    let at = offset;
-    while (at < offset + limit) {
-      const wanted = Math.min(2e4, offset + limit - at);
-      const raw = await cindy.host.call("lifecycle", "original", { token: retained[1], offset: at, limit: wanted });
-      const block = Array.isArray(raw?.content) ? raw.content.find((item) => item.type === "text") : void 0;
-      const page = typeof raw?.text === "string" ? raw : JSON.parse(block?.text || '{"text":"","nextOffset":null}');
-      const value = String(page.text ?? "");
-      if (!value) break;
-      chunks.push(value);
-      at += value.length;
-      if (value.length < wanted) break;
+  const expand = async (text3) => {
+    let out = "", cursor = 0, unavailable = false;
+    for (const match of text3.matchAll(/__cindy_retained__:([0-9a-f]{16})/g)) {
+      out += text3.slice(cursor, match.index);
+      const parts = [];
+      let at = 0;
+      for (; ; ) {
+        const raw = await cindy.host.call("lifecycle", "original", { token: match[1], offset: at, limit: 2e4 });
+        if (raw?.isError === true) throw new Error(`Retained original is unavailable: ${String(raw.errorCode ?? "PERMISSION_DENIED")}`);
+        const block = Array.isArray(raw?.content) ? raw.content.find((item) => item.type === "text") : void 0;
+        const page = typeof raw?.text === "string" ? raw : JSON.parse(block?.text || "{}");
+        if (page.ok === false) throw new Error(`Retained original read failed: ${String(page.errorCode ?? "UNAVAILABLE")}`);
+        const value = String(page.text ?? "");
+        if (!value) {
+          unavailable = true;
+          out += "[retained original unavailable]";
+          break;
+        }
+        parts.push(value);
+        at += value.length;
+        if (page.nextOffset === null || value.length < 2e4) break;
+      }
+      out += parts.join("");
+      cursor = match.index + match[0].length;
     }
-    return { call_id: callId, text: chunks.join(""), offset, limit };
-  }
-  if (callId) {
-    const call = typeof args.part === "string" && args.part === "result" ? "" : current.byArgs.get(callId) ?? "";
-    const text2 = call + (trip ?? "");
-    return { call_id: callId, text: text2.slice(offset, offset + limit), offset, limit };
-  }
+    return { text: out + text3.slice(cursor), unavailable };
+  };
+  const expandedArgs = await expand(current.byArgs.get(callId) ?? "");
+  const expanded = await expand(trip ?? "");
+  const call = typeof args.part === "string" && args.part === "result" ? "" : expandedArgs.text;
+  const text2 = call + (call ? "\n\n" : "") + expanded.text;
+  const end = cutBefore(text2, Math.min(text2.length, offset + limit));
+  const slice = text2.slice(offset, end);
+  return { call_id: callId, text: slice, offset, limit, nextOffset: offset + slice.length < text2.length ? offset + slice.length : null, unavailable: expanded.unavailable || expandedArgs.unavailable };
 }
 function register(api) {
   globalThis.cindy = api;
@@ -864,9 +890,11 @@ function register(api) {
         return;
       }
     }
-    if (msg?.type === "tool-call" && msg.tool === "read") {
+    if (msg?.type === "tool-call" && msg.tool === "cindy_toolfold_read") {
       try {
-        const result = await readTool(msg.args || {}, msg.sessionId);
+        const supplied = msg.args && typeof msg.args === "object" ? msg.args : {};
+        const context = supplied.session_context && typeof supplied.session_context === "object" ? supplied.session_context : {};
+        const result = await readTool(supplied, context.session_id);
         api.send({ type: "tool-result", callId: msg.callId, ok: true, result });
       } catch (error) {
         api.send({ type: "tool-result", callId: msg.callId, ok: false, message: String(error) });

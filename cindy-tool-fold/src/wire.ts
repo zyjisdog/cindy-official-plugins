@@ -386,6 +386,15 @@ export function foldTrips(request: Json, plan: FoldPlan): Json {
   const original = [...((copy[LIST_KEY[format]] as unknown[]) ?? [])];
   FOLDERS[format](copy, plan);
   mergeAcrossGaps(copy, format, original);
+  if (format === 'chat') {
+    const list = copy.messages;
+    if (Array.isArray(list)) copy.messages = list.filter(message => {
+      if (!isObject(message) || message.role !== 'assistant') return true;
+      if (Array.isArray(message.tool_calls) && message.tool_calls.length === 0) delete message.tool_calls;
+      if (Array.isArray(message.content) && message.content.length === 0) message.content = null;
+      return !(message.content == null && message.tool_calls == null);
+    });
+  }
   return copy;
 }
 
@@ -618,9 +627,13 @@ function mergeAcrossGaps(request: Json, format: WireFormat, original: readonly u
       const blocks = (message: Json): unknown[] =>
         typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : Array.isArray(message.content) ? message.content : [];
       prev!.content = [...blocks(prev!), ...blocks(item)];
+      if (blocks(prev!).length === 0) prev!.content = null;
       prev!.tool_calls = [...((prev!.tool_calls as unknown[]) ?? []), ...((item.tool_calls as unknown[]) ?? [])];
+      if ((prev!.tool_calls as unknown[]).length === 0) delete prev!.tool_calls;
     } else {
-      prev!.content = [...((prev!.content as unknown[]) ?? []), ...((item.content as unknown[]) ?? [])];
+      const blocks = (message: Json): unknown[] =>
+        typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : Array.isArray(message.content) ? message.content : [];
+      prev!.content = [...blocks(prev!), ...blocks(item)];
     }
   }
   request[LIST_KEY[format]] = out;

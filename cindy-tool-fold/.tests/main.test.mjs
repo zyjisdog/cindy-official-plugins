@@ -26,17 +26,29 @@ test('payload folds old trips and the read tool returns retained original text',
     content.push({ role: 'assistant', content: [{ type: 'tool_use', id: `c${i}`, name: 'bash', input: { command: `echo ${i}` } }] });
     content.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `c${i}`, content: [{ type: 'text', text: i === 0 ? '__cindy_retained__:' + 'a'.repeat(16) : 'x'.repeat(2000) }] }] });
   }
-  await api.handler({ type: 'event', name: 'will-model-request', hookId: 'h', data: { phase: 'payload', request: { messages: content }, retained: [{ token: 'a'.repeat(16), chars: 20000, preview: 'x'.repeat(2000) }] } });
+  await api.handler({ type: 'event', name: 'will-model-request', hookId: 'h', data: { phase: 'payload', sessionId: 'default', request: { messages: content }, retained: [{ token: 'a'.repeat(16), chars: 20000, preview: 'x'.repeat(2000) }] } });
   await api.handler({ type: 'event', name: 'will-model-request', hookId: 'other', data: { phase: 'payload', sessionId: 'other', request: { messages: [] }, retained: [] } });
   const verdict = sent.find(message => message.type === 'event-verdict');
   assert.equal(verdict.action, 'transform');
   assert.match(JSON.stringify(verdict.request), /\[folded\]/);
-  await api.handler({ type: 'tool-call', tool: 'read', callId: 'read', sessionId: 'default', args: { call_id: 'c0', offset: 19990, limit: 20 } });
+  await api.handler({ type: 'tool-call', tool: 'cindy_toolfold_read', callId: 'read', args: { call_id: 'c0', offset: 19990, limit: 20, part: 'result', session_context: { session_id: 'default' } } });
   assert.equal(hostCalls, 1);
   assert.deepEqual(sent.at(-1).result.text, '0123456789');
-  await api.handler({ type: 'tool-call', tool: 'read', callId: 'read-other', sessionId: 'other', args: { call_id: 'c0' } });
+  await api.handler({ type: 'tool-call', tool: 'cindy_toolfold_read', callId: 'read-other', args: { call_id: 'c0', session_context: { session_id: 'other' } } });
   assert.equal(sent.at(-1).ok, false);
   assert.match(sent.at(-1).message, /No such call/);
+  await api.handler({ type: 'tool-call', tool: 'cindy_toolfold_read', callId: 'read-no-context', args: { call_id: 'c0' } });
+  assert.equal(sent.at(-1).ok, false);
+  assert.match(sent.at(-1).message, /session context/);
+  api.host.call = async () => ({ isError: true, content: [{ type: 'text', text: '{"ok":false,"errorCode":"PERMISSION_DENIED"}' }] });
+  await api.handler({ type: 'tool-call', tool: 'cindy_toolfold_read', callId: 'read-denied', args: { call_id: 'c0', session_context: { session_id: 'default' } } });
+  assert.equal(sent.at(-1).ok, false);
+  assert.match(sent.at(-1).message, /unavailable/);
+  api.host.call = async () => ({ content: [{ type: 'text', text: '{"text":"","nextOffset":null}' }] });
+  await api.handler({ type: 'tool-call', tool: 'cindy_toolfold_read', callId: 'read-evicted', args: { call_id: 'c0', session_context: { session_id: 'default' } } });
+  assert.equal(sent.at(-1).ok, true);
+  assert.equal(sent.at(-1).result.unavailable, true);
+  assert.match(sent.at(-1).result.text, /retained original unavailable/);
 });
 
 test('payload failures skip optimization without blocking the request', async () => {
@@ -129,8 +141,10 @@ test('four provider endpoints produce the same visible projection and read back 
     assert.equal(visibleText(request, format).includes('result-1:'), false, `${format} must hide old output`);
     assert.match(visibleText(request, format), /\[folded\]/, `${format} record`);
     projections[format] = visibleText(request, format).replaceAll(/r\d+/g, 'rN');
-    for (let i = 1; i <= 32; i += 1) {
-      const read = await readTool({ call_id: `c${i}`, part: 'result', limit: 20000 }, `request-${format}`);
+    for (let i = 1; i <= 17; i += 1) {
+      let read;
+      try { read = await readTool({ call_id: `c${i}`, part: 'result', limit: 20000 }, `request-${format}`); }
+      catch (error) { throw new Error(`${format} c${i}: ${String(error)}`, { cause: error }); }
       assert.equal(read.text, `result-${i}:` + 'y'.repeat(1100));
     }
   }

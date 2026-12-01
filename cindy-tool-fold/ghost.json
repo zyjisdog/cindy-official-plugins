@@ -6,6 +6,7 @@
   "whenToUse": "需要减少长任务里反复发送的工具输出；可在记录中按调用 id 或批次取回原文。",
   "version": "0.1.0",
   "minCindyVersion": "0.1.160",
+  "sessionContext": true,
   "entry": "main.js",
   "subscribe": {
     "hooks": ["will-model-request"],

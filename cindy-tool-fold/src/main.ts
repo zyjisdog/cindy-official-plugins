@@ -1,45 +1,42 @@
 import { planFold, sizesFrom, tripViews } from './planner';
 import { listTrips } from './wire';
+import { cutBefore } from './core';
 import { makeSession, type FoldSession } from './session';
 
 const sessions = new Map<string, FoldSession>();
-// Indexing uses the provider-neutral session view; Pi results are independent messages.
-function sessionInput(request: any) {
-  if (!Array.isArray(request?.messages) || !request.messages.some((message: any) => message?.role === 'toolResult')) return request;
-  const messages: any[] = [];
-  const results = new Map(request.messages.filter((message: any) => message?.role === 'toolResult').map((message: any) => [message.toolCallId, message]));
-  for (const message of request.messages) {
-    if (message?.role === 'toolResult') continue;
-    if (message?.role !== 'assistant' || !Array.isArray(message.content)) { messages.push(message); continue; }
-    const calls = message.content.filter((block: any) => block?.type === 'toolCall');
-    messages.push(message);
-    for (const block of calls) {
-      const result = results.get(block.id);
-      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: block.id, content: result?.content ?? [], is_error: result?.isError === true }] });
-    }
-  }
-  return { ...request, messages };
-}
-const key = (sessionId?: unknown) => typeof sessionId === 'string' && sessionId ? sessionId : 'default';
+const key = (sessionId?: unknown) => {
+  if (typeof sessionId !== 'string' || !sessionId) throw new Error('Missing host-minted session context.');
+  return sessionId;
+};
 
 export function fold(request: unknown, retained: unknown, limits?: unknown, sessionId?: unknown) {
   const k = key(sessionId);
   const sizes = sizesFrom(retained);
   const result = planFold(request as never, sizes, limits as never);
-  const original = makeSession(sessionInput(request), sessions.get(k));
-  const next = makeSession(sessionInput(result.next), original);
   const trips = tripViews(listTrips(request as never, sizes));
+  const allowed = new Set<string>();
+  for (const batch of result.plan.batches) {
+    for (const index of batch.members) for (const call of trips[index]?.calls ?? []) allowed.add(call.id);
+    const anchor = trips[batch.anchor];
+    for (const call of anchor?.calls ?? []) allowed.add(call.id);
+    if (anchor?.calls.length) allowed.add(anchor.calls[anchor.calls.length - 1].id);
+  }
+  const original = makeSession(request as never, sessions.get(k), allowed);
+  const next = makeSession(result.next as never, original, allowed);
   for (const batch of result.plan.batches) {
     const members: string[] = [];
     for (const index of batch.members) for (const call of trips[index]?.calls ?? []) members.push(call.id);
     const batchId = batch.record.match(/read with cindy_toolfold_read\(\{"batch":"([^"]+)"/)?.[1];
     if (batchId) next.byBatch.set(batchId, members);
   }
+  sessions.delete(k);
   sessions.set(k, next);
+  while (sessions.size > 8) sessions.delete(sessions.keys().next().value!);
   return result;
 }
 
 export async function readTool(args: Record<string, unknown>, sessionId?: unknown) {
+  if (!args.call_id && !args.batch) throw new Error('Provide call_id or batch.');
   const current = sessions.get(key(sessionId));
   if (!current) throw new Error('No request has been folded for this session yet.');
   const callId = String(args.call_id ?? '');
@@ -50,29 +47,35 @@ export async function readTool(args: Record<string, unknown>, sessionId?: unknow
   if (callId && trip === undefined) throw new Error('No such call in the latest request.');
   const offset = Math.max(0, Number(args.offset) || 0);
   const limit = Math.min(20000, Math.max(1, Number(args.limit) || 20000));
-  const retained = String(trip).match(/__cindy_retained__:([0-9a-f]{16})/);
   if (batchId) return { batch: batchId, calls: members };
-  if (retained) {
-    const chunks = [];
-    let at = offset;
-    while (at < offset + limit) {
-      const wanted = Math.min(20000, offset + limit - at);
-      const raw = await cindy.host.call('lifecycle', 'original', { token: retained[1], offset: at, limit: wanted });
-      const block = Array.isArray(raw?.content) ? raw.content.find((item: { type?: string; text?: string }) => item.type === 'text') : undefined;
-      const page = typeof raw?.text === 'string' ? raw : JSON.parse(block?.text || '{"text":"","nextOffset":null}');
-      const value = String(page.text ?? '');
-      if (!value) break;
-      chunks.push(value);
-      at += value.length;
-      if (value.length < wanted) break;
+  const expand = async (text: string) => {
+    let out = '', cursor = 0, unavailable = false;
+    for (const match of text.matchAll(/__cindy_retained__:([0-9a-f]{16})/g)) {
+      out += text.slice(cursor, match.index);
+      const parts: string[] = [];
+      let at = 0;
+      for (;;) {
+        const raw = await cindy.host.call('lifecycle', 'original', { token: match[1], offset: at, limit: 20000 });
+        if (raw?.isError === true) throw new Error(`Retained original is unavailable: ${String(raw.errorCode ?? 'PERMISSION_DENIED')}`);
+        const block = Array.isArray(raw?.content) ? raw.content.find((item: { type?: string; text?: string }) => item.type === 'text') : undefined;
+        const page = typeof raw?.text === 'string' ? raw : JSON.parse(block?.text || '{}');
+        if (page.ok === false) throw new Error(`Retained original read failed: ${String(page.errorCode ?? 'UNAVAILABLE')}`);
+        const value = String(page.text ?? '');
+        if (!value) { unavailable = true; out += '[retained original unavailable]'; break; }
+        parts.push(value); at += value.length;
+        if (page.nextOffset === null || value.length < 20000) break;
+      }
+      out += parts.join(''); cursor = match.index! + match[0].length;
     }
-    return { call_id: callId, text: chunks.join(''), offset, limit };
-  }
-  if (callId) {
-    const call = typeof args.part === 'string' && args.part === 'result' ? '' : current.byArgs.get(callId) ?? '';
-    const text = call + (trip ?? '');
-    return { call_id: callId, text: text.slice(offset, offset + limit), offset, limit };
-  }
+    return { text: out + text.slice(cursor), unavailable };
+  };
+  const expandedArgs = await expand(current.byArgs.get(callId) ?? '');
+  const expanded = await expand(trip ?? '');
+  const call = typeof args.part === 'string' && args.part === 'result' ? '' : expandedArgs.text;
+  const text = call + (call ? '\n\n' : '') + expanded.text;
+  const end = cutBefore(text, Math.min(text.length, offset + limit));
+  const slice = text.slice(offset, end);
+  return { call_id: callId, text: slice, offset, limit, nextOffset: offset + slice.length < text.length ? offset + slice.length : null, unavailable: expanded.unavailable || expandedArgs.unavailable };
 }
 
 export function register(api: any) {
@@ -90,9 +93,11 @@ export function register(api: any) {
         return;
       }
     }
-    if (msg?.type === 'tool-call' && (msg.tool === 'read')) {
+    if (msg?.type === 'tool-call' && msg.tool === 'cindy_toolfold_read') {
       try {
-        const result = await readTool(msg.args || {}, msg.sessionId);
+        const supplied = (msg.args && typeof msg.args === 'object' ? msg.args : {}) as Record<string, unknown>;
+        const context = (supplied.session_context && typeof supplied.session_context === 'object' ? supplied.session_context : {}) as { session_id?: unknown };
+        const result = await readTool(supplied, context.session_id);
         api.send({ type: 'tool-result', callId: msg.callId, ok: true, result });
       } catch (error) {
         api.send({ type: 'tool-result', callId: msg.callId, ok: false, message: String(error) });
